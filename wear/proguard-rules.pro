@@ -1,0 +1,1 @@
+-keep class com.geofield.maps.wear.** { *; }

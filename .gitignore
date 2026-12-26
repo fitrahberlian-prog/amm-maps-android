@@ -1,0 +1,20 @@
+# Gradle & Build outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+wear/build/
+captures/
+local.properties
+
+# IDE files
+.idea/
+*.iml
+.DS_Store
+
+# Scratch & old root APK exports (only keep releases/ v3.0.0 APKs)
+assets_work/
+/*.apk
+*.ap_
+*.aab
+*.dex

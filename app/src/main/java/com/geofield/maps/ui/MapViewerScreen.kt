@@ -1,0 +1,1226 @@
+package com.geofield.maps.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddLocationAlt
+import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.GpsNotFixed
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Straighten
+import androidx.compose.material.icons.filled.Terrain
+import androidx.compose.material.icons.filled.TrackChanges
+import androidx.compose.material.icons.filled.Watch
+import androidx.compose.material.icons.filled.ZoomOutMap
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.geofield.maps.geopdf.GeoMath
+import com.geofield.maps.location.CompassState
+import com.geofield.maps.location.ElevationSource
+import com.geofield.maps.location.GpsLocationState
+import com.geofield.maps.location.LocationSourceMode
+import java.util.Locale
+
+@Composable
+fun MapViewerScreen(
+    state: MapUiState,
+    gpsState: GpsLocationState,
+    compassState: CompassState,
+    onBack: () -> Unit,
+    onImportKmlClick: () -> Unit,
+    onRequestGpsClick: () -> Unit,
+    onTakeCameraPhotoClick: () -> Unit,
+    onPickGalleryPhotoClick: () -> Unit,
+    onShowToast: (String) -> Unit,
+    viewModel: MapViewModel
+) {
+    val map = state.activeMap ?: return
+    val isOsm = map.isOsmMap
+    val bitmap = state.activeBitmap
+    if (!isOsm && bitmap == null) return
+    val transform = map.transform
+    val isDark = LocalIsDarkTheme.current
+
+    DisposableEffect(Unit) {
+        viewModel.startCompass()
+        onDispose { viewModel.stopCompass() }
+    }
+
+    var showMenu by remember { mutableStateOf(false) }
+    var showLayersSheet by remember { mutableStateOf(false) }
+    var showInfoDialog by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var showWearDialog by remember { mutableStateOf(false) }
+    var showUtmZoneDialog by remember { mutableStateOf(false) }
+    var showElevationDialog by remember { mutableStateOf(false) }
+    var showStakeoutDialog by remember { mutableStateOf(false) }
+    var showExportDialog by remember { mutableStateOf(false) }
+    var showThemeDialog by remember { mutableStateOf(false) }
+    var showCompassDialog by remember { mutableStateOf(false) }
+    var showLocationSourceDialog by remember { mutableStateOf(false) }
+    var dismissedCompassAlert by remember { mutableStateOf(false) }
+    var showCalibrationCoordDialogForPoint by remember { mutableIntStateOf(0) }
+    var zoomCommand by remember { mutableStateOf(0 to 1f) }
+
+    val visiblePlacemarks = remember(state.placemarks, state.kmlLayers, state.showUserPlacemarks) {
+        state.visiblePlacemarks()
+    }
+
+    val crosshairGeo = remember(isOsm, state.osmCrosshairGeo, state.crosshairPagePoint, transform) {
+        if (isOsm) {
+            state.osmCrosshairGeo
+        } else if (transform.isGeoreferenced) {
+            transform.pageToGeo(state.crosshairPagePoint.x, state.crosshairPagePoint.y)
+        } else null
+    }
+
+    val measureCount = if (isOsm) state.osmMeasurePoints.size else state.measurePoints.size
+
+    val totalMeasureMeters = remember(isOsm, state.osmMeasurePoints, state.measurePoints, transform) {
+        if (isOsm) {
+            if (state.osmMeasurePoints.size < 2) 0.0
+            else {
+                var sum = 0.0
+                for (i in 1 until state.osmMeasurePoints.size) {
+                    sum += GeoMath.distanceMeters(state.osmMeasurePoints[i - 1], state.osmMeasurePoints[i])
+                }
+                sum
+            }
+        } else {
+            if (!transform.isGeoreferenced || state.measurePoints.size < 2) 0.0
+            else {
+                var sum = 0.0
+                for (i in 1 until state.measurePoints.size) {
+                    val a = transform.pageToGeo(state.measurePoints[i - 1].x, state.measurePoints[i - 1].y)
+                    val b = transform.pageToGeo(state.measurePoints[i].x, state.measurePoints[i].y)
+                    if (a != null && b != null) sum += GeoMath.distanceMeters(a, b)
+                }
+                sum
+            }
+        }
+    }
+
+    val lastSegmentBearing = remember(isOsm, state.osmMeasurePoints, state.measurePoints, transform) {
+        if (isOsm) {
+            if (state.osmMeasurePoints.size < 2) null
+            else GeoMath.bearingDegrees(
+                state.osmMeasurePoints[state.osmMeasurePoints.size - 2],
+                state.osmMeasurePoints.last()
+            )
+        } else {
+            if (!transform.isGeoreferenced || state.measurePoints.size < 2) null
+            else {
+                val a = transform.pageToGeo(
+                    state.measurePoints[state.measurePoints.size - 2].x,
+                    state.measurePoints[state.measurePoints.size - 2].y
+                )
+                val b = transform.pageToGeo(state.measurePoints.last().x, state.measurePoints.last().y)
+                if (a != null && b != null) GeoMath.bearingDegrees(a, b) else null
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (isOsm) {
+            InteractiveOsmMapCanvas(
+                mapId = map.id,
+                basemapStyle = state.osmBasemapStyle,
+                visiblePlacemarks = visiblePlacemarks,
+                kmlLayers = state.kmlLayers,
+                gpsState = gpsState,
+                toolMode = state.toolMode,
+                measureGeoPoints = state.osmMeasurePoints,
+                selectedPlacemarkId = state.selectedPlacemark?.id,
+                stakeoutTarget = state.stakeoutTarget,
+                jumpRequest = state.osmJump,
+                zoomCommandNonce = zoomCommand,
+                onCrosshairGeoChanged = { viewModel.updateOsmCrosshairGeo(it) },
+                onPlacemarkTapped = { viewModel.selectPlacemark(it) },
+                onKmlFeatureTapped = { layerName, feat -> viewModel.selectKmlFeature(layerName, feat) },
+                onLongPressGeoPoint = { viewModel.openAddPlacemarkAtGeoPoint(it) },
+                onMeasureTapGeoPoint = { viewModel.addOsmMeasurePoint(it) },
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            InteractiveGeoMapCanvas(
+                bitmap = bitmap!!,
+                highResTile = state.activeTile,
+                transform = transform,
+                visiblePlacemarks = visiblePlacemarks,
+                kmlLayers = state.kmlLayers,
+                gpsState = gpsState,
+                toolMode = state.toolMode,
+                measurePoints = state.measurePoints,
+                selectedPlacemarkId = state.selectedPlacemark?.id,
+                stakeoutTarget = state.stakeoutTarget,
+                cameraJump = state.cameraJump,
+                zoomCommandNonce = zoomCommand,
+                onCrosshairChanged = { viewModel.updateCrosshairPagePoint(it) },
+                onViewportChanged = { rect, z, cw, ch -> viewModel.onMapViewportChanged(rect, z, cw, ch) },
+                onPlacemarkTapped = { viewModel.selectPlacemark(it) },
+                onKmlFeatureTapped = { layerName, feat -> viewModel.selectKmlFeature(layerName, feat) },
+                onLongPressPagePoint = { viewModel.openAddPlacemarkAtPagePoint(it) },
+                onMeasureTapPagePoint = { viewModel.addMeasurePoint(it) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Top Overlay: Header Bar + Live Coordinate & Elevation Strip
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = (if (isDark) ForestNightHeader else ForestDark).copy(alpha = 0.95f),
+                shadowElevation = 4.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Kembali",
+                            tint = Color.White
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = map.name,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = when {
+                                isOsm -> "Peta Dasar: ${state.osmBasemapStyle.label} (OpenStreetMap)"
+                                transform.isGeoreferenced -> transform.crsName
+                                else -> "Non-Georef • Tekan ⋮ untuk kalibrasi"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isOsm || transform.isGeoreferenced) Color(0xFFA7F3D0) else Color(0xFFFDE68A),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = { showThemeDialog = true }) {
+                        Icon(
+                            imageVector = when (state.themeMode) {
+                                AppThemeMode.SYSTEM -> Icons.Default.BrightnessAuto
+                                AppThemeMode.LIGHT -> Icons.Default.LightMode
+                                AppThemeMode.DARK -> Icons.Default.DarkMode
+                            },
+                            contentDescription = "Tema Tampilan (${state.themeMode.label})",
+                            tint = if (isDark) Color(0xFFFDE047) else Color.White
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            viewModel.refreshWearStatus()
+                            showWearDialog = true
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Watch,
+                            contentDescription = "Sinkronisasi Wear OS",
+                            tint = if (state.wearStatus.isConnected) Color(0xFF4ADE80) else Color.White
+                        )
+                    }
+                    Box {
+                        IconButton(onClick = { showMenu = true }) {
+                            Icon(Icons.Default.MoreVert, "Menu Lainnya", tint = Color.White)
+                        }
+                        DropdownMenu(
+                            expanded = showMenu,
+                            onDismissRequest = { showMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    val srcLabel = if (state.locationSourceMode == LocationSourceMode.EXTERNAL_RTK_MOCK) {
+                                        "RTK Eksternal"
+                                    } else {
+                                        "GPS HP"
+                                    }
+                                    Text("Sumber Lokasi ($srcLabel)")
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    showLocationSourceDialog = true
+                                }
+                            )
+                            if (isOsm) {
+                                DropdownMenuItem(
+                                    text = { Text("Ganti Peta Dasar (OSM / Topo / Satelit)") },
+                                    onClick = {
+                                        showMenu = false
+                                        viewModel.cycleOsmBasemap()
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Tema Tampilan (${state.themeMode.label})") },
+                                onClick = {
+                                    showMenu = false
+                                    showThemeDialog = true
+                                }
+                            )
+                            if (!isOsm) {
+                                DropdownMenuItem(
+                                    text = { Text("Bagikan Peta PDF") },
+                                    onClick = {
+                                        showMenu = false
+                                        viewModel.shareActivePdfMap()
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Info Peta & Georeference") },
+                                onClick = {
+                                    showMenu = false
+                                    showInfoDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Ekspor KMZ (Kompatibel Avenza iOS)") },
+                                onClick = {
+                                    showMenu = false
+                                    showExportDialog = true
+                                }
+                            )
+                            if (!isOsm) {
+                                DropdownMenuItem(
+                                    text = { Text("Kalibrasi Manual 2-Titik") },
+                                    onClick = {
+                                        showMenu = false
+                                        viewModel.startManualCalibration()
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Tentang AMM Maps") },
+                                onClick = {
+                                    showMenu = false
+                                    showAboutDialog = true
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Live Coordinate, Indonesia UTM Zone, GPS / RTK & Elevation HUD
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = if (isDark) Color(0xEE090F1A) else Color(0xDD0F172A),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    val isExternalRtk = state.locationSourceMode == LocationSourceMode.EXTERNAL_RTK_MOCK
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { viewModel.cycleCoordFormat() }
+                        ) {
+                            Text(
+                                text = if (crosshairGeo != null) {
+                                    GeoMath.formatCoordinate(crosshairGeo, state.coordFormat, state.selectedUtmZone)
+                                } else {
+                                    "PDF belum tergeoreferensi (ketuk ⋮ untuk kalibrasi)"
+                                },
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (crosshairGeo != null) {
+                                Text(
+                                    text = "${state.coordFormat.label} (ketuk ganti format)",
+                                    color = Color(0xFF94A3B8),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = ForestPrimary,
+                            modifier = Modifier.clickable { showUtmZoneDialog = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Public,
+                                    contentDescription = "Zona UTM Indonesia",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "UTM ${state.selectedUtmZone.shortCode}",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = when {
+                                isExternalRtk && gpsState.hasFix && gpsState.isMockLocation -> Color(0xFF047857)
+                                isExternalRtk && gpsState.isTracking -> Color(0xFFB45309)
+                                gpsState.hasFix -> Color(0xFF1E3A8A)
+                                gpsState.isTracking -> Color(0xFF78350F)
+                                else -> Color(0xFF334155)
+                            },
+                            modifier = Modifier.clickable { showLocationSourceDialog = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (gpsState.hasFix) Icons.Default.GpsFixed else Icons.Default.GpsNotFixed,
+                                    contentDescription = "Sumber Lokasi",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(3.dp))
+                                Text(
+                                    text = when {
+                                        isExternalRtk && gpsState.hasFix && gpsState.isMockLocation -> {
+                                            val acc = gpsState.accuracyMeters
+                                            if (acc != null && acc < 1f) {
+                                                String.format(Locale.US, "RTK ±%.2fm", acc)
+                                            } else {
+                                                "RTK ±${acc?.toInt() ?: 0}m"
+                                            }
+                                        }
+                                        isExternalRtk && gpsState.isTracking -> "RTK Cari"
+                                        isExternalRtk -> "RTK"
+                                        gpsState.hasFix -> "±${gpsState.accuracyMeters?.toInt() ?: 0}m"
+                                        gpsState.isTracking -> "Cari"
+                                        else -> "GPS"
+                                    },
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+
+                    // Live Elevation strip (External RTK GNSS direct OR Phone GPS + Barometer)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                if (isExternalRtk) {
+                                    showLocationSourceDialog = true
+                                } else {
+                                    if (!gpsState.isTracking) onRequestGpsClick()
+                                    showElevationDialog = true
+                                }
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Terrain,
+                                contentDescription = "Elevasi",
+                                tint = if (isExternalRtk) Color(0xFF34D399) else Color(0xFF38BDF8),
+                                modifier = Modifier.size(14.dp)
+                            )
+                            val elevText = when {
+                                isExternalRtk -> gpsState.altitude?.let { alt ->
+                                    String.format(Locale.US, "Elev: %.2f m", alt)
+                                } ?: if (gpsState.isTracking) "Elev: Menunggu RTK..." else "Elev: Aktifkan RTK"
+                                else -> gpsState.altitude?.let { alt ->
+                                    String.format(Locale.US, "Elev: %.1f m", alt)
+                                } ?: if (gpsState.isTracking) "Elev: Mengukur..." else "Elev: Aktifkan GPS"
+                            }
+                            Text(
+                                text = elevText,
+                                color = if (isExternalRtk) Color(0xFF6EE7B7) else Color(0xFF7DD3FC),
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            val srcChipColor = when (gpsState.elevationSource) {
+                                ElevationSource.EXTERNAL_RTK -> Color(0xFF047857)
+                                ElevationSource.GPS_BARO_CALIBRATED -> Color(0xFF14532D)
+                                ElevationSource.MANUAL_BARO_CALIBRATED -> Color(0xFF78350F)
+                                ElevationSource.GPS_ONLY -> Color(0xFF1E3A8A)
+                                else -> Color(0xFF334155)
+                            }
+                            if (gpsState.elevationSource != ElevationSource.NONE) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = srcChipColor
+                                ) {
+                                    Text(
+                                        text = gpsState.elevationSource.shortLabel,
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                        }
+                        val rightMeta = when {
+                            isExternalRtk -> "RTK Eksternal (Non-Baro)"
+                            gpsState.pressureHpa != null -> String.format(Locale.US, "%.1f hPa • Kalibrasi", gpsState.pressureHpa)
+                            gpsState.hasBarometer -> "Barometer siap"
+                            else -> "GPS Only"
+                        }
+                        Text(
+                            text = rightMeta,
+                            color = Color(0xFF94A3B8),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Proactive Compass Calibration Notification Banner when compass accuracy is low
+            if (compassState.isAvailable && compassState.needsCalibration && !dismissedCompassAlert) {
+                CompassCalibrationBanner(
+                    onCalibrateClick = { showCompassDialog = true },
+                    onDismiss = { dismissedCompassAlert = true }
+                )
+            }
+
+            // Live Interactive Compass Rose Badge
+            if (compassState.isAvailable) {
+                CompassBadgeOverlay(
+                    compass = compassState,
+                    onClick = { showCompassDialog = true }
+                )
+            }
+        }
+
+        // Right-side Floating Action Cluster
+        Column(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (isOsm) {
+                SmallFloatingActionButton(
+                    onClick = { viewModel.cycleOsmBasemap() },
+                    containerColor = Color(0xFF1D4ED8),
+                    contentColor = Color.White,
+                    shape = CircleShape
+                ) {
+                    Icon(Icons.Default.Map, contentDescription = "Ganti Basemap OSM / Topo / Satelit")
+                }
+            }
+
+            SmallFloatingActionButton(
+                onClick = onRequestGpsClick,
+                containerColor = if (gpsState.isTracking) Color(0xFF2563EB) else MaterialTheme.colorScheme.surface,
+                contentColor = if (gpsState.isTracking) Color.White else MaterialTheme.colorScheme.onSurface,
+                shape = CircleShape
+            ) {
+                Icon(Icons.Default.MyLocation, contentDescription = "Lokasi GPS Saya")
+            }
+
+            SmallFloatingActionButton(
+                onClick = { showStakeoutDialog = true },
+                containerColor = if (state.stakeoutTarget != null) Color(0xFFEA580C) else MaterialTheme.colorScheme.surface,
+                contentColor = if (state.stakeoutTarget != null) Color.White else Color(0xFFEA580C),
+                shape = CircleShape
+            ) {
+                Icon(Icons.Default.TrackChanges, contentDescription = "Stakeout / Cari Koordinat XY")
+            }
+
+            SmallFloatingActionButton(
+                onClick = {
+                    val next = if (state.toolMode == MapToolMode.MEASURE_DISTANCE) {
+                        MapToolMode.NORMAL
+                    } else {
+                        MapToolMode.MEASURE_DISTANCE
+                    }
+                    viewModel.setToolMode(next)
+                },
+                containerColor = if (state.toolMode == MapToolMode.MEASURE_DISTANCE) AmberAccent else MaterialTheme.colorScheme.surface,
+                contentColor = if (state.toolMode == MapToolMode.MEASURE_DISTANCE) Color.White else MaterialTheme.colorScheme.onSurface,
+                shape = CircleShape
+            ) {
+                Icon(Icons.Default.Straighten, contentDescription = "Ukur Jarak")
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            SmallFloatingActionButton(
+                onClick = { zoomCommand = (zoomCommand.first + 1) to 1.6f },
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                shape = CircleShape
+            ) {
+                Icon(Icons.Default.Add, contentDescription = "Perbesar")
+            }
+
+            SmallFloatingActionButton(
+                onClick = { zoomCommand = (zoomCommand.first + 1) to (1f / 1.6f) },
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                shape = CircleShape
+            ) {
+                Icon(Icons.Default.Remove, contentDescription = "Perkecil")
+            }
+
+            SmallFloatingActionButton(
+                onClick = { zoomCommand = (zoomCommand.first + 1) to 0f },
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.primary,
+                shape = CircleShape
+            ) {
+                Icon(Icons.Default.ZoomOutMap, contentDescription = "Zoom Out ke Seluruh Peta")
+            }
+        }
+
+        // Bottom Workspace Control Panel
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            when (state.toolMode) {
+                MapToolMode.NORMAL -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        state.stakeoutTarget?.let { stTarget ->
+                            StakeoutHudCard(
+                                target = stTarget,
+                                gpsState = gpsState,
+                                selectedUtmZone = state.selectedUtmZone,
+                                onRequestGps = onRequestGpsClick,
+                                onFocusTarget = { viewModel.focusStakeoutTarget() },
+                                onEditTarget = { showStakeoutDialog = true },
+                                onSaveAsPlacemark = { viewModel.saveStakeoutTargetAsPlacemark() },
+                                onClose = { viewModel.clearStakeout() }
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            shadowElevation = 8.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                BottomMapAction(
+                                    icon = Icons.Default.AddLocationAlt,
+                                    label = "Tambah Titik",
+                                    tint = Color(0xFFEF4444),
+                                    onClick = { viewModel.setToolMode(MapToolMode.DROP_PIN_CROSSHAIR) }
+                                )
+                                BottomMapAction(
+                                    icon = Icons.Default.TrackChanges,
+                                    label = "Stakeout",
+                                    tint = Color(0xFFEA580C),
+                                    onClick = { showStakeoutDialog = true }
+                                )
+                                BottomMapAction(
+                                    icon = Icons.Default.FileOpen,
+                                    label = "KMZ / DXF",
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                    onClick = onImportKmlClick
+                                )
+                                BottomMapAction(
+                                    icon = Icons.Default.Layers,
+                                    label = "Titik (${state.placemarks.size})",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    onClick = { showLayersSheet = true }
+                                )
+                                BottomMapAction(
+                                    icon = Icons.Default.Share,
+                                    label = "Ekspor",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    onClick = { showExportDialog = true }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                MapToolMode.DROP_PIN_CROSSHAIR -> {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 8.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Arahkan crosshair (+) ke lokasi titik",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                IconButton(
+                                    onClick = { viewModel.setToolMode(MapToolMode.NORMAL) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, "Batal")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        if (isOsm) {
+                                            viewModel.openAddPlacemarkAtGeoPoint(state.osmCrosshairGeo)
+                                        } else {
+                                            viewModel.openAddPlacemarkAtPagePoint(state.crosshairPagePoint)
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isDark) Color(0xFF15803D) else ForestPrimary,
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Icon(Icons.Default.AddLocationAlt, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Di Crosshair")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!gpsState.isTracking) onRequestGpsClick()
+                                        viewModel.openAddPlacemarkAtGps()
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Default.MyLocation, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Di GPS Saya")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                MapToolMode.MEASURE_DISTANCE -> {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 8.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = if (isOsm || transform.isGeoreferenced) {
+                                            "Total Jarak: ${GeoMath.formatDistance(totalMeasureMeters)}"
+                                        } else {
+                                            "Kalibrasi peta untuk mengukur jarak"
+                                        },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    val sub = buildString {
+                                        append("Ketuk peta untuk menambah titik ukur ($measureCount)")
+                                        lastSegmentBearing?.let { b ->
+                                            append(
+                                                String.format(
+                                                    Locale.US,
+                                                    " • Azimuth %.0f° %s",
+                                                    b,
+                                                    GeoMath.cardinalDirection(b)
+                                                )
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = sub,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { viewModel.setToolMode(MapToolMode.NORMAL) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(Icons.Default.Close, "Tutup Ukur")
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { viewModel.undoMeasurePoint() },
+                                    enabled = measureCount > 0
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.Undo, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Urungkan")
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.clearMeasurePoints() },
+                                    enabled = measureCount > 0
+                                ) {
+                                    Text("Bersihkan")
+                                }
+                                Spacer(Modifier.weight(1f))
+                                Button(onClick = { viewModel.setToolMode(MapToolMode.NORMAL) }) {
+                                    Text("Selesai")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                MapToolMode.CALIBRATE_POINT_1, MapToolMode.CALIBRATE_POINT_2 -> {
+                    val ptNum = if (state.toolMode == MapToolMode.CALIBRATE_POINT_1) 1 else 2
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 8.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Kalibrasi Manual: Titik Acuan $ptNum dari 2",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Geser peta hingga crosshair tepat di titik dengan koordinat UTM / Lat-Lon diketahui.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { viewModel.setToolMode(MapToolMode.NORMAL) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Batal")
+                                }
+                                Button(
+                                    onClick = { showCalibrationCoordDialogForPoint = ptNum },
+                                    modifier = Modifier.weight(1.3f)
+                                ) {
+                                    Text("Tetapkan Titik $ptNum")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Modals & Bottom Sheets ---
+
+    state.editingPlacemarkDraft?.let { draft ->
+        PlacemarkEditorDialog(
+            draft = draft,
+            isGeoreferenced = isOsm || transform.isGeoreferenced,
+            gpsState = gpsState,
+            selectedUtmZone = state.selectedUtmZone,
+            recentSymbolIds = state.recentSymbolIds,
+            onTakeCameraPhoto = onTakeCameraPhotoClick,
+            onPickGalleryPhoto = onPickGalleryPhotoClick,
+            onRemovePhoto = { viewModel.removePhotoFromDraft() },
+            onDismiss = { viewModel.dismissPlacemarkEditor() },
+            onSave = { viewModel.savePlacemarkDraft(it) }
+        )
+    }
+
+    state.selectedPlacemark?.let { pm ->
+        PlacemarkDetailSheet(
+            placemark = pm,
+            isGeoreferenced = isOsm || transform.isGeoreferenced,
+            selectedUtmZone = state.selectedUtmZone,
+            onDismiss = { viewModel.selectPlacemark(null) },
+            onEdit = { viewModel.openEditPlacemark(pm) },
+            onDelete = { viewModel.deletePlacemark(pm) },
+            onStakeout = {
+                if (!gpsState.isTracking) onRequestGpsClick()
+                viewModel.startStakeoutToPlacemark(pm)
+            },
+            onCopied = onShowToast
+        )
+    }
+
+    if (showStakeoutDialog) {
+        StakeoutInputDialog(
+            initialTarget = state.stakeoutTarget,
+            defaultUtmZone = state.selectedUtmZone,
+            crosshairGeo = crosshairGeo,
+            onConfirm = { target ->
+                showStakeoutDialog = false
+                if (!gpsState.isTracking) onRequestGpsClick()
+                viewModel.startStakeout(target)
+            },
+            onDismiss = { showStakeoutDialog = false }
+        )
+    }
+
+    state.selectedKmlFeature?.let { (layerName, feature) ->
+        KmlFeatureDetailSheet(
+            layerName = layerName,
+            feature = feature,
+            selectedUtmZone = state.selectedUtmZone,
+            onDismiss = { viewModel.selectKmlFeature("", null) },
+            onCopied = onShowToast
+        )
+    }
+
+    if (showLayersSheet) {
+        LayersAndPointsSheet(
+            kmlLayers = state.kmlLayers,
+            placemarks = state.placemarks,
+            showUserPlacemarks = state.showUserPlacemarks,
+            onToggleUserPlacemarks = { viewModel.toggleUserPlacemarksVisible(it) },
+            onToggleLayer = { id, vis -> viewModel.toggleLayerVisibility(id, vis) },
+            onDeleteLayer = { viewModel.deleteLayer(it) },
+            onImportKmlClick = onImportKmlClick,
+            onSelectPlacemark = { viewModel.jumpCameraToPlacemark(it) },
+            onEditPlacemark = { viewModel.openEditPlacemark(it) },
+            onDeletePlacemark = { viewModel.deletePlacemark(it) },
+            onDismiss = { showLayersSheet = false }
+        )
+    }
+
+    state.pendingDxfImport?.let {
+        IndonesiaUtmZonePickerDialog(
+            selectedZone = state.selectedUtmZone,
+            onSelect = { zone ->
+                if (zone.zone == null) {
+                    onShowToast("Pilih zona konkret (mis. 51S / 50S) untuk file DXF UTM")
+                } else {
+                    viewModel.confirmPendingDxfUtmZone(zone)
+                }
+            },
+            onDismiss = { viewModel.cancelPendingDxfImport() }
+        )
+    }
+
+    if (showUtmZoneDialog) {
+        IndonesiaUtmZonePickerDialog(
+            selectedZone = state.selectedUtmZone,
+            includeAuto = true,
+            onSelect = { viewModel.setSelectedUtmZone(it) },
+            onDismiss = { showUtmZoneDialog = false }
+        )
+    }
+
+    if (showElevationDialog) {
+        ElevationCalibrationDialog(
+            gpsState = gpsState,
+            onCalibrateManual = { knownAlt -> viewModel.calibrateManualElevation(knownAlt) },
+            onResetAuto = { viewModel.resetElevationToAutoGps() },
+            onStartGps = onRequestGpsClick,
+            onDismiss = { showElevationDialog = false }
+        )
+    }
+
+    if (showInfoDialog) {
+        MapInfoDialog(
+            map = map,
+            selectedUtmZone = state.selectedUtmZone,
+            onPickUtmZone = { showUtmZoneDialog = true },
+            onStartCalibration = { if (!isOsm) viewModel.startManualCalibration() },
+            onDismiss = { showInfoDialog = false }
+        )
+    }
+
+    if (showWearDialog) {
+        WearSyncDialog(
+            status = state.wearStatus,
+            onSyncNow = { viewModel.manualSyncToWatch() },
+            onRefreshStatus = { viewModel.refreshWearStatus() },
+            onDismiss = { showWearDialog = false }
+        )
+    }
+
+    if (showAboutDialog) {
+        AboutAppDialog(onDismiss = { showAboutDialog = false })
+    }
+
+    if (showThemeDialog) {
+        ThemeModePickerDialog(
+            currentMode = state.themeMode,
+            onSelect = { viewModel.setThemeMode(it) },
+            onDismiss = { showThemeDialog = false }
+        )
+    }
+
+    if (showCompassDialog) {
+        CompassAndCalibrationDialog(
+            compass = compassState,
+            onDismiss = { showCompassDialog = false }
+        )
+    }
+
+    if (showLocationSourceDialog) {
+        LocationSourcePickerDialog(
+            currentMode = state.locationSourceMode,
+            isReceivingExternalMock = gpsState.isMockLocation && gpsState.hasFix,
+            onSelectMode = { mode ->
+                viewModel.setLocationSourceMode(mode, openSettingsIfExternal = true)
+                if (!gpsState.isTracking) {
+                    onRequestGpsClick()
+                }
+            },
+            onOpenDeveloperSettings = { viewModel.requestOpenMockLocationSettings() },
+            onDismiss = { showLocationSourceDialog = false }
+        )
+    }
+
+    if (showExportDialog) {
+        var exportAsKmz by remember { mutableStateOf(true) }
+        AlertDialog(
+            onDismissRequest = { showExportDialog = false },
+            title = { Text("Ekspor Data Peta", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "${visiblePlacemarks.size} titik aktif siap diekspor beserta atribut lapangan & simbol Avenza.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    // Format selector: KMZ vs KML
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (exportAsKmz) {
+                            Button(
+                                onClick = { exportAsKmz = true },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("KMZ (Foto)") }
+                            OutlinedButton(
+                                onClick = { exportAsKmz = false },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("KML") }
+                        } else {
+                            OutlinedButton(
+                                onClick = { exportAsKmz = true },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("KMZ (Foto)") }
+                            Button(
+                                onClick = { exportAsKmz = false },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("KML") }
+                        }
+                    }
+
+                    // 4 Export Destinations
+                    Button(
+                        onClick = {
+                            showExportDialog = false
+                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.SAVE_TO_DEVICE)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Simpan ke Perangkat (File)")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showExportDialog = false
+                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.QUICK_SHARE)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Bagikan via Quick Share")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showExportDialog = false
+                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.WHATSAPP)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Bagikan via WhatsApp")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showExportDialog = false
+                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.OTHER_PLATFORMS)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Bagikan ke Platform Lainnya")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showExportDialog = false }) {
+                    Text("Tutup")
+                }
+            }
+        )
+    }
+
+    if (showCalibrationCoordDialogForPoint > 0) {
+        val ptNum = showCalibrationCoordDialogForPoint
+        CalibrationCoordDialog(
+            pointNumber = ptNum,
+            defaultUtmZone = state.selectedUtmZone,
+            onDismiss = { showCalibrationCoordDialogForPoint = 0 },
+            onConfirm = { geo ->
+                showCalibrationCoordDialogForPoint = 0
+                if (ptNum == 1) {
+                    viewModel.setCalibrationPoint1(state.crosshairPagePoint, geo)
+                } else {
+                    viewModel.completeCalibrationPoint2(state.crosshairPagePoint, geo)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun BottomMapAction(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(24.dp)
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1
+        )
+    }
+}

@@ -21,6 +21,18 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = project.findProperty("AMM_KEYSTORE_PATH") as String?
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = project.findProperty("AMM_KEYSTORE_PASS") as String? ?: ""
+                keyAlias = project.findProperty("AMM_KEY_ALIAS") as String? ?: ""
+                keyPassword = project.findProperty("AMM_KEY_PASS") as String? ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -28,9 +40,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign release build with debug keystore if no release keystore is configured
-            // so the generated APK can be directly installed on Android devices for testing.
-            signingConfig = signingConfigs.getByName("debug")
+            val ksPath = project.findProperty("AMM_KEYSTORE_PATH") as String?
+            signingConfig = if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

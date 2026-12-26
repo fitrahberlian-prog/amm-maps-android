@@ -17,6 +17,18 @@ android {
         versionName = "3.0.0"
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = project.findProperty("AMM_KEYSTORE_PATH") as String?
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storePassword = project.findProperty("AMM_KEYSTORE_PASS") as String? ?: ""
+                keyAlias = project.findProperty("AMM_KEY_ALIAS") as String? ?: ""
+                keyPassword = project.findProperty("AMM_KEY_PASS") as String? ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             // Disabled R8/resource shrinking to prevent stripping Play Services Wearable / Wear Compose internals
@@ -27,7 +39,12 @@ android {
                 "proguard-rules.pro"
             )
             // Signed with the SAME keystore as :app (required by Wear OS Data Layer signature matching!)
-            signingConfig = signingConfigs.getByName("debug")
+            val ksPath = project.findProperty("AMM_KEYSTORE_PATH") as String?
+            signingConfig = if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

@@ -14,6 +14,10 @@ local.properties
 
 # Scratch & old root APK exports (only keep releases/ v3.0.0 APKs)
 assets_work/
+keystore/
+galaxy-store/
+*.jks
+*.keystore
 /*.apk
 *.ap_
 *.aab

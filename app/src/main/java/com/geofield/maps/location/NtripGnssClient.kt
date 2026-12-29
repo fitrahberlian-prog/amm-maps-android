@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -26,12 +27,18 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.sqrt
 
-enum class RtkFixQuality(val code: Int, val label: String, val shortBadge: String, val colorHex: Long) {
-    INVALID(0, "No Fix", "NO FIX", 0xFF64748B),
-    GPS_SINGLE(1, "GPS Single (Autonomous)", "SINGLE", 0xFFD97706),
-    DGPS(2, "DGPS / SBAS", "DGPS", 0xFF0284C7),
-    RTK_FIXED(4, "RTK FIXED (Presisi cm)", "RTK FIXED", 0xFF059669),
-    RTK_FLOAT(5, "RTK FLOAT (Desimeter)", "RTK FLOAT", 0xFFEA580C);
+enum class RtkFixQuality(
+    val code: Int,
+    val label: String,
+    val shortBadge: String,
+    val spokenIndonesian: String,
+    val colorHex: Long
+) {
+    INVALID(0, "No Fix", "NO FIX", "RTK tidak ada sinyal", 0xFF64748B),
+    GPS_SINGLE(1, "Single", "SINGLE", "RTK Single", 0xFFD97706),
+    DGPS(2, "DGPS", "DGPS", "RTK DGPS", 0xFF0284C7),
+    RTK_FIXED(4, "Fix", "FIX", "RTK Fix", 0xFF059669),
+    RTK_FLOAT(5, "Float", "FLOAT", "RTK Float", 0xFFEA580C);
 
     companion object {
         fun fromGgaCode(code: Int): RtkFixQuality = when (code) {
@@ -59,13 +66,21 @@ data class NmeaGnssFix(
     val timestampMs: Long = System.currentTimeMillis()
 )
 
+/**
+ * NTRIP CORS + Stonex RTK GNSS configuration.
+ * Pre-filled with PT AMM / IDN: PTVI (MIND ID) CORS defaults (NTRIP 2.0, bboh-rtcm3msm5, 5s GGA, 2.0m pole).
+ */
 data class NtripConfig(
-    val host: String = "rtk.big.go.id",
-    val port: Int = 2101,
-    val mountpoint: String = "NEAR-RTCM3",
-    val username: String = "",
-    val password: String = "",
-    val roverTransport: String = "TCP", // "TCP" or "BLUETOOTH"
+    val profileName: String = "IDN: PTVI (MIND ID)",
+    val host: String = "114.8.141.81",
+    val port: Int = 2001,
+    val ntripVersion: String = "2.0",
+    val mountpoint: String = "bboh-rtcm3msm5",
+    val username: String = "vale1234",
+    val password: String = "vale1234",
+    val ggaIntervalSec: Int = 5,
+    val poleHeightMeters: Double = 2.0,
+    val roverTransport: String = "BLUETOOTH", // "BLUETOOTH" (Stonex SPP) or "TCP"
     val roverTcpHost: String = "192.168.4.1",
     val roverTcpPort: Int = 9000,
     val bluetoothDeviceAddress: String = "",
@@ -78,13 +93,13 @@ data class NtripClientStatus(
     val rtcmBytesReceived: Long = 0L,
     val nmeaSentencesCount: Int = 0,
     val latestFix: NmeaGnssFix? = null,
-    val statusText: String = "Belum terhubung ke rover RTK",
+    val statusText: String = "Belum terhubung",
     val lastRawNmea: String = ""
 )
 
 /**
- * Pure-Kotlin NMEA-0183 parser supporting GGA, GST, and RMC from external RTK GNSS rovers
- * (Emlid Reach, CHCNAV, ComNav, South, Trimble, u-blox ZED-F9P).
+ * Pure-Kotlin NMEA-0183 parser supporting GGA, GST, and RMC from Stonex RTK GNSS
+ * (S900A, S980A, S990A, S700A, S850A, S580) & standard external RTK GNSS rovers.
  */
 object NmeaParser {
     private var lastLatStd: Float? = null
@@ -93,7 +108,7 @@ object NmeaParser {
     private var lastBearing: Float? = null
     private var lastSpeedMps: Float? = null
 
-    fun parseLine(line: String): NmeaGnssFix? {
+    fun parseLine(line: String, poleHeightMeters: Double = 0.0): NmeaGnssFix? {
         val trimmed = line.trim()
         if (!trimmed.startsWith("$")) return null
         val body = trimmed.substringBefore('*')
@@ -120,7 +135,8 @@ object NmeaParser {
                 val q = parts[6].toIntOrNull() ?: 0
                 val sats = parts[7].toIntOrNull() ?: 0
                 val hdop = parts[8].toFloatOrNull()
-                val alt = parts[9].toDoubleOrNull()
+                val rawAlt = parts[9].toDoubleOrNull()
+                val groundAlt = rawAlt?.let { it - poleHeightMeters }
                 val geoid = parts[11].toDoubleOrNull()
                 val fixQ = RtkFixQuality.fromGgaCode(q)
 
@@ -138,7 +154,7 @@ object NmeaParser {
                 NmeaGnssFix(
                     latitude = lat,
                     longitude = lon,
-                    altitudeMeters = alt,
+                    altitudeMeters = groundAlt,
                     geoidSepMeters = geoid,
                     fixQuality = fixQ,
                     satellites = sats,
@@ -166,9 +182,9 @@ object NmeaParser {
 }
 
 /**
- * Built-in Android NTRIP v1/v2 Caster + Bluetooth SPP / TCP GNSS Rover client.
- * Streams RTCM3 corrections from NTRIP caster directly to the connected rover and reads
- * live NMEA-0183 GGA/GST sentences back into LocationTracker.
+ * Built-in Android NTRIP v1/v2 Caster + Stonex Bluetooth SPP / TCP GNSS Rover client.
+ * Streams RTCM3 MSM5 corrections from NTRIP caster directly to Stonex rover and reads
+ * live NMEA-0183 GGA/GST sentences (with Pole Height correction) into LocationTracker.
  */
 class NtripGnssClient(
     private val context: Context,
@@ -187,6 +203,13 @@ class NtripGnssClient(
     @Volatile
     private var latestGgaForNtrip: String? = null
 
+    private fun isLikelyStonex(name: String): Boolean {
+        val up = name.uppercase(Locale.US)
+        return up.contains("STONEX") || up.contains("S900") || up.contains("S980") ||
+            up.contains("S990") || up.contains("S700") || up.contains("S850") ||
+            up.contains("S580") || up.contains("S3") || up.contains("GNSS")
+    }
+
     @SuppressLint("MissingPermission")
     fun listPairedBluetoothDevices(): List<Pair<String, String>> {
         return runCatching {
@@ -194,18 +217,74 @@ class NtripGnssClient(
             val adapter: BluetoothAdapter? = mgr?.adapter
             adapter?.bondedDevices?.map { dev: BluetoothDevice ->
                 (dev.name ?: "Bluetooth GNSS") to dev.address
-            }?.sortedBy { it.first } ?: emptyList()
+            }?.sortedWith(
+                compareByDescending<Pair<String, String>> { isLikelyStonex(it.first) }
+                    .thenBy { it.first }
+            ) ?: emptyList()
         }.getOrDefault(emptyList())
+    }
+
+    /**
+     * Fetches the NTRIP Caster Sourcetable ("GET MOUNTPOINT LIST") and parses all STR mountpoints.
+     */
+    suspend fun fetchMountpointList(
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        ntripVersion: String = "2.0"
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val socket = Socket()
+            try {
+                socket.connect(InetSocketAddress(host.trim(), port), 8000)
+                socket.soTimeout = 8000
+                val out = socket.getOutputStream()
+                val authHeader = if (username.isNotBlank()) {
+                    val cred = Base64.encodeToString("$username:$password".toByteArray(), Base64.NO_WRAP)
+                    "Authorization: Basic $cred\r\n"
+                } else ""
+                val isV2 = ntripVersion.startsWith("2")
+                val req = buildString {
+                    append(if (isV2) "GET / HTTP/1.1\r\n" else "GET / HTTP/1.0\r\n")
+                    append("Host: ${host.trim()}:$port\r\n")
+                    if (isV2) append("Ntrip-Version: Ntrip/2.0\r\n")
+                    append("User-Agent: NTRIP AMM-Maps/5.1\r\n")
+                    append("Accept: */*\r\n")
+                    append("Connection: close\r\n")
+                    append(authHeader)
+                    append("\r\n")
+                }
+                out.write(req.toByteArray(Charsets.US_ASCII))
+                out.flush()
+
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))
+                val mounts = mutableListOf<String>()
+                var linesRead = 0
+                while (linesRead < 600) {
+                    val line = reader.readLine() ?: break
+                    linesRead++
+                    if (line.startsWith("ENDSOURCETABLE")) break
+                    if (line.startsWith("STR;")) {
+                        val cols = line.split(';')
+                        val mp = cols.getOrNull(1)?.trim().orEmpty()
+                        if (mp.isNotBlank()) mounts.add(mp)
+                    }
+                }
+                mounts.distinct()
+            } finally {
+                runCatching { socket.close() }
+            }
+        }
     }
 
     fun connect(config: NtripConfig) {
         disconnect()
         _status.value = NtripClientStatus(
             isConnected = false,
-            statusText = "Menghubungkan ke rover (${config.roverTransport})..."
+            statusText = "Menghubungkan rover..."
         )
 
-        // 1) Connect to external RTK Rover via Bluetooth SPP or TCP
         roverJob = scope.launch {
             var btSocket: BluetoothSocket? = null
             var tcpSocket: Socket? = null
@@ -216,9 +295,12 @@ class NtripGnssClient(
                     val dev = mgr?.adapter?.getRemoteDevice(config.bluetoothDeviceAddress)
                         ?: throw IllegalStateException("Perangkat Bluetooth tidak ditemukan")
                     @SuppressLint("MissingPermission")
-                    val sock = dev.createRfcommSocketToServiceRecord(sppUuid)
-                    @SuppressLint("MissingPermission")
-                    sock.connect()
+                    val sock = try {
+                        dev.createRfcommSocketToServiceRecord(sppUuid).also { it.connect() }
+                    } catch (_: Exception) {
+                        // Insecure RFCOMM fallback often required by Stonex S900A/S980A/S990A boards
+                        dev.createInsecureRfcommSocketToServiceRecord(sppUuid).also { it.connect() }
+                    }
                     btSocket = sock
                     roverOutStream = sock.outputStream
                     sock.inputStream
@@ -233,10 +315,9 @@ class NtripGnssClient(
 
                 _status.value = _status.value.copy(
                     isConnected = true,
-                    statusText = "Terhubung ke rover • Membaca NMEA..."
+                    statusText = "Terhubung • Membaca NMEA"
                 )
 
-                // Start NTRIP RTCM3 stream if host & mountpoint configured
                 if (config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
                     startNtripStream(config)
                 }
@@ -247,7 +328,7 @@ class NtripGnssClient(
                     if (line.contains("GGA", ignoreCase = true) && line.startsWith("$")) {
                         latestGgaForNtrip = line.trim()
                     }
-                    val parsed = NmeaParser.parseLine(line)
+                    val parsed = NmeaParser.parseLine(line, poleHeightMeters = config.poleHeightMeters)
                     val cur = _status.value
                     if (parsed != null) {
                         _status.value = cur.copy(
@@ -269,7 +350,7 @@ class NtripGnssClient(
                 _status.value = _status.value.copy(
                     isConnected = false,
                     isNtripStreaming = false,
-                    statusText = "Rover terputus: ${e.message ?: "gagal koneksi"}"
+                    statusText = "Terputus: ${e.message ?: "gagal koneksi"}"
                 )
             } finally {
                 roverOutStream = null
@@ -295,9 +376,12 @@ class NtripGnssClient(
                 } else ""
 
                 val mount = config.mountpoint.trim().removePrefix("/")
+                val isV2 = config.ntripVersion.startsWith("2")
                 val req = buildString {
-                    append("GET /$mount HTTP/1.0\r\n")
-                    append("User-Agent: NTRIP AMM-Maps/5.0.0\r\n")
+                    append(if (isV2) "GET /$mount HTTP/1.1\r\n" else "GET /$mount HTTP/1.0\r\n")
+                    append("Host: ${config.host.trim()}:${config.port}\r\n")
+                    if (isV2) append("Ntrip-Version: Ntrip/2.0\r\n")
+                    append("User-Agent: NTRIP AMM-Maps/5.1\r\n")
                     append("Accept: */*\r\n")
                     append("Connection: close\r\n")
                     append(authHeader)
@@ -306,7 +390,7 @@ class NtripGnssClient(
                 out.write(req.toByteArray(Charsets.US_ASCII))
                 out.flush()
 
-                // Launch periodic GGA sender for VRS/NEAR casters (every 5 seconds)
+                val delayMs = (config.ggaIntervalSec.coerceIn(1, 30) * 1000L)
                 val ggaUplink = launch {
                     while (isActive) {
                         latestGgaForNtrip?.let { gga ->
@@ -315,7 +399,7 @@ class NtripGnssClient(
                                 out.flush()
                             }
                         }
-                        delay(5000)
+                        delay(delayMs)
                     }
                 }
 
@@ -340,7 +424,7 @@ class NtripGnssClient(
                                 totalBytes += rem
                             }
                         } else {
-                            throw IllegalStateException("NTRIP Caster menolak: ${txt.lines().firstOrNull().orEmpty()}")
+                            throw IllegalStateException("NTRIP ditolak: ${txt.lines().firstOrNull().orEmpty()}")
                         }
                     } else {
                         runCatching {
@@ -366,27 +450,6 @@ class NtripGnssClient(
         }
     }
 
-    /**
-     * Reads one shot from a paired Bluetooth SPP Laser Rangefinder (TruPulse / Leica).
-     */
-    @SuppressLint("MissingPermission")
-    suspend fun readSingleBluetoothLaserShot(deviceAddress: String): Result<String> {
-        return runCatching {
-            val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val dev = mgr?.adapter?.getRemoteDevice(deviceAddress)
-                ?: error("Perangkat Bluetooth tidak ditemukan")
-            val sock = dev.createRfcommSocketToServiceRecord(sppUuid)
-            sock.connect()
-            try {
-                val reader = BufferedReader(InputStreamReader(sock.inputStream, Charsets.US_ASCII))
-                val line = reader.readLine() ?: error("Tidak ada data laser masuk")
-                line
-            } finally {
-                runCatching { sock.close() }
-            }
-        }
-    }
-
     fun disconnect() {
         ntripJob?.cancel()
         roverJob?.cancel()
@@ -396,7 +459,7 @@ class NtripGnssClient(
         _status.value = NtripClientStatus(
             isConnected = false,
             isNtripStreaming = false,
-            statusText = "Terputus dari rover RTK"
+            statusText = "Terputus"
         )
     }
 }

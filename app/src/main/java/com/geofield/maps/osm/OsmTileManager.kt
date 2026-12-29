@@ -28,12 +28,30 @@ enum class OsmBasemapStyle(
 ) {
     OSM_STANDARD("osm", "OSM", "© OpenStreetMap", 19),
     TOPO("topo", "Topo", "© OpenTopoMap", 17),
-    SATELLITE("sat", "Satelit", "© Esri World Imagery", 18);
+    SATELLITE("bing_sat", "Satelit Bing", "© Bing Aerial", 19);
 
     fun tileUrl(z: Int, x: Int, y: Int): String = when (this) {
         OSM_STANDARD -> "https://tile.openstreetmap.org/$z/$x/$y.png"
         TOPO -> "https://tile.opentopomap.org/$z/$x/$y.png"
-        SATELLITE -> "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
+        SATELLITE -> {
+            val server = (x + y) and 3
+            val qk = toBingQuadKey(z, x, y)
+            "https://ecn.t$server.tiles.virtualearth.net/tiles/a$qk.jpeg?g=14880"
+        }
+    }
+
+    companion object {
+        fun toBingQuadKey(zoom: Int, tileX: Int, tileY: Int): String {
+            val sb = StringBuilder(zoom.coerceAtLeast(1))
+            for (i in zoom downTo 1) {
+                var digit = 0
+                val mask = 1 shl (i - 1)
+                if ((tileX and mask) != 0) digit += 1
+                if ((tileY and mask) != 0) digit += 2
+                sb.append(digit)
+            }
+            return sb.toString()
+        }
     }
 }
 
@@ -68,9 +86,7 @@ object OsmProjection {
 }
 
 /**
- * Asynchronous OpenStreetMap / Topo / Satellite tile loader with 2-level cache:
- * 1) In-memory LruCache (instant 60fps Canvas draws)
- * 2) Disk cache in app cacheDir/osm_tiles/ (tiles remain viewable offline in the field!)
+ * Asynchronous OpenStreetMap / Topo / Bing Aerial Satellite tile loader with memory + disk LRU cache.
  */
 class OsmTileManager(context: Context) {
 
@@ -90,16 +106,13 @@ class OsmTileManager(context: Context) {
         return inFlight.contains(key(style, z, x, y))
     }
 
-    /**
-     * Loads a tile from memory -> disk -> network, caching it on disk for offline reuse.
-     */
     suspend fun loadTile(style: OsmBasemapStyle, z: Int, x: Int, y: Int): Bitmap? = withContext(Dispatchers.IO) {
         val k = key(style, z, x, y)
         getMemoryTile(style, z, x, y)?.let { return@withContext it }
         if (!inFlight.add(k)) return@withContext null
 
         try {
-            val tileFile = File(diskCacheDir, "${style.id}/$z/$x/$y.png")
+            val tileFile = File(diskCacheDir, "${style.id}/$z/$x/$y.tile")
             if (tileFile.exists() && tileFile.length() > 100) {
                 val decoded = BitmapFactory.decodeFile(tileFile.absolutePath)
                 if (decoded != null) {
@@ -108,13 +121,12 @@ class OsmTileManager(context: Context) {
                 }
             }
 
-            // Download over HTTP with compliant User-Agent
             val url = URL(style.tileUrl(z, x, y))
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", "AMM-Maps/5.0.0 (PT Antareja Mahada Makmur; Android)")
-                setRequestProperty("Accept", "image/png,image/jpeg,image/*")
+                setRequestProperty("User-Agent", "AMM-Maps/5.1.0 (PT Antareja Mahada Makmur; Android)")
+                setRequestProperty("Accept", "image/jpeg,image/png,image/*")
             }
             try {
                 if (conn.responseCode == HttpURLConnection.HTTP_OK) {
@@ -139,73 +151,4 @@ class OsmTileManager(context: Context) {
             inFlight.remove(k)
         }
     }
-
-    /**
-     * Pre-downloads tiles around a geographic bounding box (radius ~2.5 km) across zoom levels
-     * so field teams can work 100% offline inside the mining pit.
-     */
-    suspend fun downloadRegionTiles(
-        style: OsmBasemapStyle,
-        center: GeoPoint,
-        radiusDegrees: Double = 0.022,
-        minZoom: Int = 12,
-        maxZoom: Int = 16,
-        onProgress: (OfflineCacheProgress) -> Unit
-    ): Int = withContext(Dispatchers.IO) {
-        val zMin = minZoom.coerceIn(8, style.maxZoom)
-        val zMax = maxZoom.coerceIn(zMin, style.maxZoom)
-        val tasks = mutableListOf<Triple<Int, Int, Int>>()
-        for (z in zMin..zMax) {
-            val n = 1 shl z
-            val (px1, py1) = OsmProjection.latLonToWorldPixel(center.latitude + radiusDegrees, center.longitude - radiusDegrees, z.toDouble())
-            val (px2, py2) = OsmProjection.latLonToWorldPixel(center.latitude - radiusDegrees, center.longitude + radiusDegrees, z.toDouble())
-            val xStart = (minOf(px1, px2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
-            val xEnd = (maxOf(px1, px2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
-            val yStart = (minOf(py1, py2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
-            val yEnd = (maxOf(py1, py2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
-            for (x in xStart..xEnd) {
-                for (y in yStart..yEnd) {
-                    tasks.add(Triple(z, x, y))
-                    if (tasks.size >= 450) break
-                }
-                if (tasks.size >= 450) break
-            }
-            if (tasks.size >= 450) break
-        }
-        var done = 0
-        var downloaded = 0
-        onProgress(OfflineCacheProgress(isRunning = true, done = 0, total = tasks.size))
-        for ((z, x, y) in tasks) {
-            val f = File(diskCacheDir, "${style.id}/$z/$x/$y.png")
-            if (f.exists() && f.length() > 100) {
-                downloaded++
-            } else if (loadTile(style, z, x, y) != null) {
-                downloaded++
-            }
-            done++
-            if (done % 5 == 0 || done == tasks.size) {
-                onProgress(OfflineCacheProgress(isRunning = done < tasks.size, done = done, total = tasks.size))
-            }
-        }
-        downloaded
-    }
-
-    fun getCacheSizeBytes(): Long {
-        fun walk(f: File): Long = if (f.isDirectory) f.listFiles()?.sumOf { walk(it) } ?: 0L else f.length()
-        return runCatching { walk(diskCacheDir) }.getOrDefault(0L)
-    }
-
-    fun clearDiskCache() {
-        runCatching {
-            memoryCache.evictAll()
-            diskCacheDir.deleteRecursively()
-            diskCacheDir.mkdirs()
-        }
-    }
 }
-
-data class OfflineCacheProgress(
-    val isRunning: Boolean = false,
-    val done: Int = 0,
-    val total: Int = 0
-)

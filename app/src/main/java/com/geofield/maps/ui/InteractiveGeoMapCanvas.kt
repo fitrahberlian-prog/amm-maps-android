@@ -5,8 +5,11 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -74,19 +77,22 @@ fun InteractiveGeoMapCanvas(
     selectedPlacemarkId: String?,
     stakeoutTarget: com.geofield.maps.geopdf.StakeoutTarget? = null,
     showLabels: Boolean = true,
-    trackPoints: List<com.geofield.maps.field.TrackPoint> = emptyList(),
     hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
     cameraJump: CameraJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
     onCrosshairChanged: (PagePoint) -> Unit,
     onViewportChanged: (NormalizedRect, Float, Int, Int) -> Unit,
     onPlacemarkTapped: (UserPlacemark) -> Unit,
+    onPlacemarkMoved: (UserPlacemark, PagePoint) -> Unit = { _, _ -> },
     onKmlFeatureTapped: (String, KmlFeature) -> Unit,
     onLongPressPagePoint: (PagePoint) -> Unit,
     onMeasureTapPagePoint: (PagePoint) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    var draggingPlacemark by remember { mutableStateOf<UserPlacemark?>(null) }
+    var dragScreenPos by remember { mutableStateOf<Offset?>(null) }
     val baseImageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
     val tileImageBitmap = remember(highResTile) { highResTile?.bitmap?.asImageBitmap() }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
@@ -229,7 +235,57 @@ fun InteractiveGeoMapCanvas(
                 notifyViewportAndCrosshair()
             }
             .pointerInput(bitmap) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { startPos ->
+                        if (currentToolMode != MapToolMode.NORMAL) return@detectDragGesturesAfterLongPress
+                        var closestPm: UserPlacemark? = null
+                        var bestDist = 66f
+                        for (pm in currentPlacemarks) {
+                            val pt = resolvePlacemarkPagePoint(pm, currentTransform) ?: continue
+                            val sp = pageToScreen(pt)
+                            val sym = AvenzaSymbolCatalog.byId(pm.symbolId)
+                            val centerY = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) sp.y - 24f else sp.y
+                            val d = min(
+                                hypot((startPos.x - sp.x).toDouble(), (startPos.y - sp.y).toDouble()),
+                                hypot((startPos.x - sp.x).toDouble(), (startPos.y - centerY).toDouble())
+                            ).toFloat()
+                            if (d < bestDist) {
+                                bestDist = d
+                                closestPm = pm
+                            }
+                        }
+                        if (closestPm != null) {
+                            draggingPlacemark = closestPm
+                            dragScreenPos = startPos
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        } else {
+                            onLongPressPagePoint(screenToPage(startPos))
+                        }
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (draggingPlacemark != null) {
+                            change.consume()
+                            dragScreenPos = (dragScreenPos ?: change.position) + dragAmount
+                        }
+                    },
+                    onDragEnd = {
+                        val pm = draggingPlacemark
+                        val finalPos = dragScreenPos
+                        draggingPlacemark = null
+                        dragScreenPos = null
+                        if (pm != null && finalPos != null) {
+                            onPlacemarkMoved(pm, screenToPage(finalPos))
+                        }
+                    },
+                    onDragCancel = {
+                        draggingPlacemark = null
+                        dragScreenPos = null
+                    }
+                )
+            }
+            .pointerInput(bitmap) {
                 detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
+                    if (draggingPlacemark != null) return@detectTransformGestures
                     val oldZoom = zoom
                     val newZoom = (oldZoom * gestureZoom).coerceIn(0.85f, 25f)
                     val ratio = newZoom / oldZoom
@@ -263,11 +319,6 @@ fun InteractiveGeoMapCanvas(
                             )
                         }
                         notifyViewportAndCrosshair()
-                    },
-                    onLongPress = { tapPos ->
-                        if (currentToolMode == MapToolMode.NORMAL) {
-                            onLongPressPagePoint(screenToPage(tapPos))
-                        }
                     },
                     onTap = { tapPos ->
                         if (currentToolMode == MapToolMode.MEASURE_DISTANCE) {
@@ -451,8 +502,10 @@ fun InteractiveGeoMapCanvas(
 
             val drawAllLabels = inViewportPlacemarks.size <= 28 || zoom >= 2.6f
 
-            for ((pm, sp) in inViewportPlacemarks) {
-                val isSelected = pm.id == selectedPlacemarkId
+            for ((pm, origSp) in inViewportPlacemarks) {
+                val isDraggingThis = draggingPlacemark?.id == pm.id && dragScreenPos != null
+                val sp = if (isDraggingThis) dragScreenPos!! else origSp
+                val isSelected = pm.id == selectedPlacemarkId || isDraggingThis
                 val sym = AvenzaSymbolCatalog.byId(pm.symbolId)
                 val iconImg = getSymbolImage(sym.id)
 
@@ -462,7 +515,10 @@ fun InteractiveGeoMapCanvas(
                     if (sym.anchor == AvenzaAnchor.CENTER) 48 else 58
                 }
 
-                if (isSelected) {
+                if (isDraggingThis) {
+                    drawCircle(color = Color(0x5510B981), radius = 36f, center = sp)
+                    drawCircle(color = Color(0xFF10B981), radius = 10f, center = sp, style = Stroke(width = 3f))
+                } else if (isSelected) {
                     val haloCenter = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
                         Offset(sp.x, sp.y - iconSizePx * 0.48f)
                     } else sp
@@ -475,15 +531,16 @@ fun InteractiveGeoMapCanvas(
                     )
                 }
 
+                val pinDrawSp = if (isDraggingThis) Offset(sp.x, sp.y - 26f) else sp
                 if (iconImg != null) {
                     val aspect = iconImg.width.toFloat() / iconImg.height.toFloat().coerceAtLeast(1f)
                     val drawH = iconSizePx
                     val drawW = (iconSizePx * aspect).roundToInt().coerceAtLeast(24)
-                    val left = (sp.x - drawW / 2f).roundToInt()
+                    val left = (pinDrawSp.x - drawW / 2f).roundToInt()
                     val top = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
-                        (sp.y - drawH).roundToInt()
+                        (pinDrawSp.y - drawH).roundToInt()
                     } else {
-                        (sp.y - drawH / 2f).roundToInt()
+                        (pinDrawSp.y - drawH / 2f).roundToInt()
                     }
                     drawImage(
                         image = iconImg,
@@ -492,18 +549,18 @@ fun InteractiveGeoMapCanvas(
                     )
                 } else {
                     val pinColor = Color(PlacemarkPresets.parseColorArgb(pm.colorHex))
-                    drawFallbackPin(sp, pinColor, isSelected)
+                    drawFallbackPin(pinDrawSp, pinColor, isSelected)
                 }
 
                 if (isSelected || (showLabels && drawAllLabels)) {
                     val labelY = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
-                        sp.y - iconSizePx - 6f
+                        pinDrawSp.y - iconSizePx - 6f
                     } else {
-                        sp.y - iconSizePx / 2f - 8f
+                        pinDrawSp.y - iconSizePx / 2f - 8f
                     }
                     drawLabelBadge(
-                        text = pm.title,
-                        anchorX = sp.x,
+                        text = if (isDraggingThis) "Geser: ${pm.title}" else pm.title,
+                        anchorX = pinDrawSp.x,
                         anchorY = labelY,
                         textPaint = labelTextPaint,
                         bgPaint = labelBgPaint
@@ -511,21 +568,8 @@ fun InteractiveGeoMapCanvas(
                 }
             }
 
-            // 5A. Draw Recorded GPS Track & Circular Geofence Hazard Zones
+            // 5A. Draw Circular Unsafe Radius Zones
             if (transform.isGeoreferenced) {
-                if (trackPoints.size >= 2) {
-                    val tPts = trackPoints.mapNotNull { tp ->
-                        transform.geoToPage(tp.latitude, tp.longitude)?.let { pageToScreen(it) }
-                    }
-                    if (tPts.size >= 2) {
-                        val tPath = Path().apply {
-                            moveTo(tPts[0].x, tPts[0].y)
-                            for (i in 1 until tPts.size) lineTo(tPts[i].x, tPts[i].y)
-                        }
-                        drawPath(tPath, Color(0xAA0C4A6E), style = Stroke(width = 9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                        drawPath(tPath, Color(0xFF38BDF8), style = Stroke(width = 5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                    }
-                }
                 for (hz in hazardZones) {
                     val c = hz.center ?: continue
                     if (!hz.isEnabled) continue

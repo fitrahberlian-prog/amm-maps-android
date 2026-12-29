@@ -543,24 +543,24 @@ fun LocationSourcePickerDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Sumber Lokasi & Elevasi", fontWeight = FontWeight.Bold) },
+        title = { Text("Sumber Lokasi", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val options = listOf(
                     Triple(
                         com.geofield.maps.location.LocationSourceMode.PHONE_GPS,
-                        "GPS HP (Internal)",
-                        "Lokasi GPS perangkat + elevasi terkalibrasi barometer HP"
+                        "GPS HP",
+                        "GPS & barometer perangkat"
                     ),
                     Triple(
                         com.geofield.maps.location.LocationSourceMode.EXTERNAL_RTK_MOCK,
-                        "Alat Eksternal (RTK Mock Location)",
-                        "Lokasi & elevasi dari aplikasi RTK pihak ke-3 via Mock Location"
+                        "RTK Eksternal (Mock)",
+                        "Via Mock Location"
                     ),
                     Triple(
                         com.geofield.maps.location.LocationSourceMode.EXTERNAL_NTRIP_BT,
-                        "Klien NTRIP / Bluetooth RTK Bawaan",
-                        "Hubungkan langsung ke rover RTK (Bluetooth/TCP) + koreksi NTRIP RTCM3 tanpa aplikasi tambahan"
+                        "Klien RTK Stonex",
+                        "Bluetooth / TCP + NTRIP"
                     )
                 )
 

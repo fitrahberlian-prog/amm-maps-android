@@ -140,7 +140,6 @@ fun AmmWearApp(
     onOpenQuickAdd: () -> Unit,
     onOpenGloveQuickTag: () -> Unit = {},
     onGloveTag: (String, String) -> Unit = { _, _ -> },
-    onToggleTriggerPhoneCamera: () -> Unit = {},
     onToggleHapticRadar: () -> Unit = {},
     onDismissGeofenceAlert: () -> Unit = {},
     onOpenPointList: () -> Unit,
@@ -216,7 +215,6 @@ fun AmmWearApp(
                 WearScreen.GLOVE_QUICK_TAG -> WearGloveQuickTagScreen(
                     state = state,
                     onGloveTag = onGloveTag,
-                    onToggleTriggerCamera = onToggleTriggerPhoneCamera,
                     onBack = onBack
                 )
                 WearScreen.POINT_LIST -> WearPointListScreen(
@@ -234,7 +232,7 @@ fun AmmWearApp(
                 )
             }
 
-            // v5.0 Geofence Red Emergency Banner overlay on Watch
+            // v5.1 Unsafe Radius Red Emergency Banner overlay on Watch (tap to mute/dismiss)
             state.geofenceAlert?.let { alert ->
                 Box(
                     modifier = Modifier
@@ -246,9 +244,9 @@ fun AmmWearApp(
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Text(
-                        text = if (alert.isInside) "⚠️ ZONA ${alert.zoneName.take(16)}!" else "⚠️ ${alert.distanceMeters.toInt()}m ke ${alert.zoneName.take(14)}",
+                        text = if (alert.isInside) "⚠️ ZONA TIDAK AMAN\n${alert.zoneName.take(18)} (Ketuk bisukan)" else "⚠️ ${alert.distanceMeters.toInt()}m: ${alert.zoneName.take(14)}",
                         color = Color.White,
-                        fontSize = 10.5.sp,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.ExtraBold,
                         textAlign = TextAlign.Center,
                         maxLines = 2
@@ -538,7 +536,7 @@ private fun WearDashboardScreen(
                 }
             }
 
-            // v5.0 1-Tap Glove Quick Tag + Remote Camera chip
+            // Quick Tap chip
             item {
                 Chip(
                     modifier = Modifier.fillMaxWidth(),
@@ -548,8 +546,7 @@ private fun WearDashboardScreen(
                         contentColor = Color.White
                     ),
                     icon = { Icon(Icons.Default.AddCircle, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text("Quick Tag 1-Tap", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
-                    secondaryLabel = { Text("SAP 1/2/3/LG + Kamera HP", fontSize = 9.5.sp) }
+                    label = { Text("Quick Tap", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
                 )
             }
 
@@ -1346,7 +1343,6 @@ private fun WearCompassNavScreen(
 private fun WearGloveQuickTagScreen(
     state: WearUiState,
     onGloveTag: (String, String) -> Unit,
-    onToggleTriggerCamera: () -> Unit,
     onBack: () -> Unit
 ) {
     val listState = rememberScalingLazyListState()
@@ -1373,26 +1369,10 @@ private fun WearGloveQuickTagScreen(
         ) {
             item {
                 Text(
-                    text = "1-Tap Sarung Tangan",
+                    text = "Quick Tap",
                     color = AccentCyan,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
-                )
-            }
-
-            item {
-                CompactChip(
-                    onClick = onToggleTriggerCamera,
-                    colors = ChipDefaults.primaryChipColors(
-                        backgroundColor = if (state.triggerPhoneCameraOnGloveTag) Color(0xFF0284C7) else Color(0xFF1E293B)
-                    ),
-                    label = {
-                        Text(
-                            if (state.triggerPhoneCameraOnGloveTag) "Picu Kamera HP: ON" else "Picu Kamera HP: OFF",
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
                 )
             }
 

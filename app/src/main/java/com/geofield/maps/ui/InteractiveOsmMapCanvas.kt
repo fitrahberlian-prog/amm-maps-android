@@ -4,8 +4,11 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -89,18 +92,21 @@ fun InteractiveOsmMapCanvas(
     selectedPlacemarkId: String?,
     stakeoutTarget: com.geofield.maps.geopdf.StakeoutTarget? = null,
     showLabels: Boolean = true,
-    trackPoints: List<com.geofield.maps.field.TrackPoint> = emptyList(),
     hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
     jumpRequest: OsmJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
     onCrosshairGeoChanged: (GeoPoint) -> Unit,
     onPlacemarkTapped: (UserPlacemark) -> Unit,
+    onPlacemarkMoved: (UserPlacemark, GeoPoint) -> Unit = { _, _ -> },
     onKmlFeatureTapped: (String, KmlFeature) -> Unit,
     onLongPressGeoPoint: (GeoPoint) -> Unit,
     onMeasureTapGeoPoint: (GeoPoint) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    var draggingPlacemark by remember { mutableStateOf<UserPlacemark?>(null) }
+    var dragScreenPos by remember { mutableStateOf<Offset?>(null) }
     val scope = rememberCoroutineScope()
     val tileManager = remember { OsmTileManager(context) }
 
@@ -240,7 +246,56 @@ fun InteractiveOsmMapCanvas(
                 onCrosshairGeoChanged(GeoPoint(centerLat, centerLon))
             }
             .pointerInput(mapId, basemapStyle) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { startPos ->
+                        if (currentToolMode != MapToolMode.NORMAL) return@detectDragGesturesAfterLongPress
+                        var closestPm: UserPlacemark? = null
+                        var bestDist = 66f
+                        for (pm in currentPlacemarks) {
+                            val sp = geoToScreen(pm.latitude, pm.longitude)
+                            val sym = AvenzaSymbolCatalog.byId(pm.symbolId)
+                            val centerY = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) sp.y - 24f else sp.y
+                            val d = min(
+                                hypot((startPos.x - sp.x).toDouble(), (startPos.y - sp.y).toDouble()),
+                                hypot((startPos.x - sp.x).toDouble(), (startPos.y - centerY).toDouble())
+                            ).toFloat()
+                            if (d < bestDist) {
+                                bestDist = d
+                                closestPm = pm
+                            }
+                        }
+                        if (closestPm != null) {
+                            draggingPlacemark = closestPm
+                            dragScreenPos = startPos
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        } else {
+                            onLongPressGeoPoint(screenToGeo(startPos))
+                        }
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (draggingPlacemark != null) {
+                            change.consume()
+                            dragScreenPos = (dragScreenPos ?: change.position) + dragAmount
+                        }
+                    },
+                    onDragEnd = {
+                        val pm = draggingPlacemark
+                        val finalPos = dragScreenPos
+                        draggingPlacemark = null
+                        dragScreenPos = null
+                        if (pm != null && finalPos != null) {
+                            onPlacemarkMoved(pm, screenToGeo(finalPos))
+                        }
+                    },
+                    onDragCancel = {
+                        draggingPlacemark = null
+                        dragScreenPos = null
+                    }
+                )
+            }
+            .pointerInput(mapId, basemapStyle) {
                 detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
+                    if (draggingPlacemark != null) return@detectTransformGestures
                     val maxZ = currentBasemap.maxZoom.toDouble()
                     val oldZ = zoomLevel
                     val zoomDelta = if (gestureZoom > 0f && gestureZoom != 1f) {
@@ -273,11 +328,6 @@ fun InteractiveOsmMapCanvas(
                         centerLat = anchorGeo.latitude
                         centerLon = anchorGeo.longitude
                         onCrosshairGeoChanged(anchorGeo)
-                    },
-                    onLongPress = { tapPos ->
-                        if (currentToolMode == MapToolMode.NORMAL) {
-                            onLongPressGeoPoint(screenToGeo(tapPos))
-                        }
                     },
                     onTap = { tapPos ->
                         if (currentToolMode == MapToolMode.MEASURE_DISTANCE) {
@@ -518,8 +568,10 @@ fun InteractiveOsmMapCanvas(
             }
             val drawAllLabels = inViewport.size <= 28 || zoomLevel >= 15.5
 
-            for ((pm, sp) in inViewport) {
-                val isSelected = pm.id == selectedPlacemarkId
+            for ((pm, origSp) in inViewport) {
+                val isDraggingThis = draggingPlacemark?.id == pm.id && dragScreenPos != null
+                val sp = if (isDraggingThis) dragScreenPos!! else origSp
+                val isSelected = pm.id == selectedPlacemarkId || isDraggingThis
                 val sym = AvenzaSymbolCatalog.byId(pm.symbolId)
                 val iconImg = getSymbolImage(sym.id)
 
@@ -529,7 +581,10 @@ fun InteractiveOsmMapCanvas(
                     if (sym.anchor == AvenzaAnchor.CENTER) 48 else 58
                 }
 
-                if (isSelected) {
+                if (isDraggingThis) {
+                    drawCircle(color = Color(0x5510B981), radius = 36f, center = sp)
+                    drawCircle(color = Color(0xFF10B981), radius = 10f, center = sp, style = Stroke(width = 3f))
+                } else if (isSelected) {
                     val haloCenter = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
                         Offset(sp.x, sp.y - iconSizePx * 0.48f)
                     } else sp
@@ -542,15 +597,16 @@ fun InteractiveOsmMapCanvas(
                     )
                 }
 
+                val pinDrawSp = if (isDraggingThis) Offset(sp.x, sp.y - 26f) else sp
                 if (iconImg != null) {
                     val aspect = iconImg.width.toFloat() / iconImg.height.toFloat().coerceAtLeast(1f)
                     val drawH = iconSizePx
                     val drawW = (iconSizePx * aspect).roundToInt().coerceAtLeast(24)
-                    val left = (sp.x - drawW / 2f).roundToInt()
+                    val left = (pinDrawSp.x - drawW / 2f).roundToInt()
                     val top = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
-                        (sp.y - drawH).roundToInt()
+                        (pinDrawSp.y - drawH).roundToInt()
                     } else {
-                        (sp.y - drawH / 2f).roundToInt()
+                        (pinDrawSp.y - drawH / 2f).roundToInt()
                     }
                     drawImage(
                         image = iconImg,
@@ -559,19 +615,19 @@ fun InteractiveOsmMapCanvas(
                     )
                 } else {
                     val c = Color(PlacemarkPresets.parseColorArgb(pm.colorHex))
-                    drawCircle(Color.White, 16f, sp)
-                    drawCircle(c, 12f, sp)
+                    drawCircle(Color.White, 16f, pinDrawSp)
+                    drawCircle(c, 12f, pinDrawSp)
                 }
 
                 if (isSelected || (showLabels && drawAllLabels)) {
                     val labelY = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
-                        sp.y - iconSizePx - 6f
+                        pinDrawSp.y - iconSizePx - 6f
                     } else {
-                        sp.y - iconSizePx / 2f - 8f
+                        pinDrawSp.y - iconSizePx / 2f - 8f
                     }
                     drawOsmLabelBadge(
-                        text = pm.title,
-                        anchorX = sp.x,
+                        text = if (isDraggingThis) "Geser: ${pm.title}" else pm.title,
+                        anchorX = pinDrawSp.x,
                         anchorY = labelY,
                         textPaint = labelTextPaint,
                         bgPaint = labelBgPaint
@@ -579,16 +635,7 @@ fun InteractiveOsmMapCanvas(
                 }
             }
 
-            // 5A. Draw Recorded GPS Track & Circular Geofence Hazard Zones
-            if (trackPoints.size >= 2) {
-                val tPath = Path()
-                trackPoints.forEachIndexed { idx, tp ->
-                    val s = geoToScreen(tp.latitude, tp.longitude)
-                    if (idx == 0) tPath.moveTo(s.x, s.y) else tPath.lineTo(s.x, s.y)
-                }
-                drawPath(tPath, Color(0xAA0C4A6E), style = Stroke(width = 9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                drawPath(tPath, Color(0xFF38BDF8), style = Stroke(width = 5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-            }
+            // 5A. Draw Circular Unsafe Radius Zones
             for (hz in hazardZones) {
                 val c = hz.center ?: continue
                 if (!hz.isEnabled) continue

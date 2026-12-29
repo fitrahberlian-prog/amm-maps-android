@@ -38,7 +38,6 @@ object WearProtocolPaths {
     const val MSG_FOCUS_POINT = "/amm/focus_point"
     const val MSG_REQUEST_MAP_TILE = "/amm/request_map_tile"
     const val MSG_MAP_TILE_RESPONSE = "/amm/map_tile_response"
-    const val MSG_REMOTE_CAMERA = "/amm/remote_camera"
     const val MSG_GEOFENCE_ALERT = "/amm/geofence_alert"
     const val KEY_PAYLOAD = "payload_json"
     const val KEY_TIMESTAMP = "updated_at"
@@ -185,29 +184,6 @@ class WearPhoneSyncClient(context: Context) :
 
     fun dismissGeofenceAlert() {
         _geofenceAlert.value = null
-    }
-
-    suspend fun sendRemoteCameraTrigger(title: String, grade: String): Boolean = withContext(Dispatchers.IO) {
-        val nClient = nodeClient ?: return@withContext false
-        val mClient = messageClient ?: return@withContext false
-        try {
-            val nodes = nClient.connectedNodes.await()
-            if (nodes.isEmpty()) return@withContext false
-            val payload = JSONObject().apply {
-                put("title", title)
-                put("grade", grade)
-            }.toString().toByteArray(Charsets.UTF_8)
-            var ok = false
-            for (n in nodes) {
-                runCatching {
-                    mClient.sendMessage(n.id, WearProtocolPaths.MSG_REMOTE_CAMERA, payload).await()
-                    ok = true
-                }
-            }
-            ok
-        } catch (_: Throwable) {
-            false
-        }
     }
 
     fun startListening() {

@@ -115,13 +115,11 @@ fun MapViewerScreen(
     var showStakeoutDialog by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
+    var showBasemapDialog by remember { mutableStateOf(false) }
     var showCompassDialog by remember { mutableStateOf(false) }
     var showLocationSourceDialog by remember { mutableStateOf(false) }
     var showNtripDialog by remember { mutableStateOf(false) }
-    var showLaserDialog by remember { mutableStateOf(false) }
-    var showTrackDialog by remember { mutableStateOf(false) }
     var showGeofenceDialog by remember { mutableStateOf(false) }
-    var showOfflineCacheDialog by remember { mutableStateOf(false) }
     var dismissedCompassAlert by remember { mutableStateOf(false) }
     var showCalibrationCoordDialogForPoint by remember { mutableIntStateOf(0) }
     var zoomCommand by remember { mutableStateOf(0 to 1f) }
@@ -197,12 +195,12 @@ fun MapViewerScreen(
                 selectedPlacemarkId = state.selectedPlacemark?.id,
                 stakeoutTarget = state.stakeoutTarget,
                 showLabels = state.showMapLabels,
-                trackPoints = state.trackSession.points,
                 hazardZones = state.hazardZones,
                 jumpRequest = state.osmJump,
                 zoomCommandNonce = zoomCommand,
                 onCrosshairGeoChanged = { viewModel.updateOsmCrosshairGeo(it) },
                 onPlacemarkTapped = { viewModel.selectPlacemark(it) },
+                onPlacemarkMoved = { pm, newGeo -> viewModel.movePlacemarkOnOsm(pm, newGeo) },
                 onKmlFeatureTapped = { layerName, feat -> viewModel.selectKmlFeature(layerName, feat) },
                 onLongPressGeoPoint = { viewModel.openAddPlacemarkAtGeoPoint(it) },
                 onMeasureTapGeoPoint = { viewModel.addOsmMeasurePoint(it) },
@@ -221,13 +219,13 @@ fun MapViewerScreen(
                 selectedPlacemarkId = state.selectedPlacemark?.id,
                 stakeoutTarget = state.stakeoutTarget,
                 showLabels = state.showMapLabels,
-                trackPoints = state.trackSession.points,
                 hazardZones = state.hazardZones,
                 cameraJump = state.cameraJump,
                 zoomCommandNonce = zoomCommand,
                 onCrosshairChanged = { viewModel.updateCrosshairPagePoint(it) },
                 onViewportChanged = { rect, z, cw, ch -> viewModel.onMapViewportChanged(rect, z, cw, ch) },
                 onPlacemarkTapped = { viewModel.selectPlacemark(it) },
+                onPlacemarkMoved = { pm, newPage -> viewModel.movePlacemarkOnPdf(pm, newPage) },
                 onKmlFeatureTapped = { layerName, feat -> viewModel.selectKmlFeature(layerName, feat) },
                 onLongPressPagePoint = { viewModel.openAddPlacemarkAtPagePoint(it) },
                 onMeasureTapPagePoint = { viewModel.addMeasurePoint(it) },
@@ -273,9 +271,9 @@ fun MapViewerScreen(
                         )
                         Text(
                             text = when {
-                                isOsm -> "Peta Dasar: ${state.osmBasemapStyle.label} (OpenStreetMap)"
+                                isOsm -> state.osmBasemapStyle.label
                                 transform.isGeoreferenced -> transform.crsName
-                                else -> "Non-Georef • Tekan ⋮ untuk kalibrasi"
+                                else -> "Non-Georef"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = if (isOsm || transform.isGeoreferenced) Color(0xFFA7F3D0) else Color(0xFFFDE68A),
@@ -290,7 +288,7 @@ fun MapViewerScreen(
                                 AppThemeMode.LIGHT -> Icons.Default.LightMode
                                 AppThemeMode.DARK -> Icons.Default.DarkMode
                             },
-                            contentDescription = "Tema Tampilan (${state.themeMode.label})",
+                            contentDescription = "Tema Tampilan",
                             tint = if (isDark) Color(0xFFFDE047) else Color.White
                         )
                     }
@@ -302,86 +300,57 @@ fun MapViewerScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Watch,
-                            contentDescription = "Sinkronisasi Wear OS",
+                            contentDescription = "Wear OS",
                             tint = if (state.wearStatus.isConnected) Color(0xFF4ADE80) else Color.White
                         )
                     }
                     Box {
                         IconButton(onClick = { showMenu = true }) {
-                            Icon(Icons.Default.MoreVert, "Menu Lainnya", tint = Color.White)
+                            Icon(Icons.Default.MoreVert, "Menu", tint = Color.White)
                         }
                         DropdownMenu(
                             expanded = showMenu,
                             onDismissRequest = { showMenu = false }
                         ) {
                             DropdownMenuItem(
-                                text = {
-                                    val srcLabel = when (state.locationSourceMode) {
-                                        LocationSourceMode.EXTERNAL_NTRIP_BT -> "NTRIP/BT RTK"
-                                        LocationSourceMode.EXTERNAL_RTK_MOCK -> "RTK Mock"
-                                        LocationSourceMode.PHONE_GPS -> "GPS HP"
-                                    }
-                                    Text("Sumber Lokasi ($srcLabel)")
-                                },
+                                text = { Text("Sumber Lokasi") },
                                 onClick = {
                                     showMenu = false
                                     showLocationSourceDialog = true
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Klien NTRIP / Bluetooth RTK") },
+                                text = { Text("Klien RTK Stonex") },
                                 onClick = {
                                     showMenu = false
                                     showNtripDialog = true
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text(if (state.showMapLabels) "Label Peta: Tampil (Ketuk Matikan)" else "Label Peta: Tersembunyi (Ketuk Tampilkan)") },
+                                text = { Text(if (state.showMapLabels) "Sembunyikan Label" else "Tampilkan Label") },
                                 onClick = {
                                     showMenu = false
                                     viewModel.toggleShowMapLabels()
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Rekam Jejak & Profil Elevasi") },
-                                onClick = {
-                                    showMenu = false
-                                    showTrackDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Geofencing & Zona Bahaya (${state.hazardZones.count { it.isEnabled }})") },
+                                text = { Text("Tambah Radius Tidak Aman") },
                                 onClick = {
                                     showMenu = false
                                     showGeofenceDialog = true
                                 }
                             )
-                            DropdownMenuItem(
-                                text = { Text("Laser Rangefinder Offset 3D") },
-                                onClick = {
-                                    showMenu = false
-                                    showLaserDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Simpan Peta Offline (Tile Cache)") },
-                                onClick = {
-                                    showMenu = false
-                                    viewModel.refreshOfflineCacheSize()
-                                    showOfflineCacheDialog = true
-                                }
-                            )
                             if (isOsm) {
                                 DropdownMenuItem(
-                                    text = { Text("Ganti Peta Dasar (OSM / Topo / Satelit)") },
+                                    text = { Text("Peta Dasar") },
                                     onClick = {
                                         showMenu = false
-                                        viewModel.cycleOsmBasemap()
+                                        showBasemapDialog = true
                                     }
                                 )
                             }
                             DropdownMenuItem(
-                                text = { Text("Tema Tampilan (${state.themeMode.label})") },
+                                text = { Text("Tema Tampilan") },
                                 onClick = {
                                     showMenu = false
                                     showThemeDialog = true
@@ -397,14 +366,14 @@ fun MapViewerScreen(
                                 )
                             }
                             DropdownMenuItem(
-                                text = { Text("Info Peta & Georeference") },
+                                text = { Text("Info Peta") },
                                 onClick = {
                                     showMenu = false
                                     showInfoDialog = true
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Ekspor KMZ (Kompatibel Avenza iOS)") },
+                                text = { Text("Ekspor KMZ (Kompatibel Avenza)") },
                                 onClick = {
                                     showMenu = false
                                     showExportDialog = true
@@ -412,7 +381,7 @@ fun MapViewerScreen(
                             )
                             if (!isOsm) {
                                 DropdownMenuItem(
-                                    text = { Text("Kalibrasi Manual 2-Titik") },
+                                    text = { Text("Kalibrasi 2-Titik") },
                                     onClick = {
                                         showMenu = false
                                         viewModel.startManualCalibration()
@@ -420,7 +389,7 @@ fun MapViewerScreen(
                                 )
                             }
                             DropdownMenuItem(
-                                text = { Text("Tentang AMM Maps") },
+                                text = { Text("Tentang Aplikasi") },
                                 onClick = {
                                     showMenu = false
                                     showAboutDialog = true
@@ -741,7 +710,7 @@ fun MapViewerScreen(
             when (state.toolMode) {
                 MapToolMode.NORMAL -> {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        // v5.0 Geofence Hazard Alert Red Banner
+                        // v5.1 Unsafe Radius Red Banner + Mute Toggle
                         state.geofenceAlert?.let { alert ->
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -751,17 +720,43 @@ fun MapViewerScreen(
                                     .fillMaxWidth()
                                     .clickable { showGeofenceDialog = true }
                             ) {
-                                Text(
-                                    text = if (alert.isInside) {
-                                        "⚠️ BAHAYA! ANDA MASUK ZONA ${alert.zoneName.uppercase()} (${alert.kind.label})"
-                                    } else {
-                                        "⚠️ PERINGATAN: ${alert.distanceToEdgeMeters.toInt()}m dari ${alert.zoneName} (${alert.kind.label})"
-                                    },
-                                    color = Color.White,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = if (alert.isInside) {
+                                            "⚠️ ZONA TIDAK AMAN: ${alert.zoneName.uppercase()}"
+                                        } else {
+                                            "⚠️ ${alert.distanceToEdgeMeters.toInt()} m dari ${alert.zoneName}"
+                                        },
+                                        color = Color.White,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (alert.isInside) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = Color(0x44000000),
+                                            modifier = Modifier.clickable { viewModel.toggleUnsafeRadiusMute() }
+                                        ) {
+                                            Text(
+                                                text = if (state.unsafeRadiusMuted) "Bunyikan" else "Bisukan",
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -770,6 +765,7 @@ fun MapViewerScreen(
                                 StakeoutBullseyeCard(
                                     target = stTarget,
                                     gps = gpsState,
+                                    headingDeg = compassState.azimuthDeg,
                                     voiceEnabled = state.stakeoutVoiceEnabled,
                                     onToggleVoice = { viewModel.toggleStakeoutVoice() },
                                     onCloseBullseye = { viewModel.toggleBullseyeMode() }
@@ -1214,60 +1210,30 @@ fun MapViewerScreen(
     }
 
     if (showNtripDialog) {
-        NtripRtkSetupDialog(
+        NtripRtkClientDialog(
             initialConfig = state.ntripConfig,
             status = state.ntripStatus,
-            pairedDevices = remember(showNtripDialog) { viewModel.listPairedBluetoothDevices() },
+            rtkVoiceEnabled = state.rtkVoiceEnabled,
+            pairedBtDevices = remember(showNtripDialog) { viewModel.listPairedBluetoothDevices() },
+            onFetchMountpoints = { host, port, user, pass, ver ->
+                viewModel.fetchNtripMountpoints(host, port, user, pass, ver)
+            },
+            onToggleRtkVoice = { viewModel.setRtkVoiceEnabled(it) },
             onConnect = { cfg -> viewModel.connectNtripRtk(cfg) },
             onDisconnect = { viewModel.disconnectNtripRtk() },
             onDismiss = { showNtripDialog = false }
         )
     }
 
-    if (showLaserDialog) {
-        val originGeo = if (gpsState.hasFix) {
-            com.geofield.maps.geopdf.GeoPoint(gpsState.latitude!!, gpsState.longitude!!, gpsState.altitude)
-        } else crosshairGeo
-        LaserRangefinderOffsetDialog(
-            originGeo = originGeo,
-            utmZone = state.selectedUtmZone,
-            compassAzimuth = compassState.azimuthDeg,
-            pairedDevices = remember(showLaserDialog) { viewModel.listPairedBluetoothDevices() },
-            onReadBluetoothShot = { addr, onParsed -> viewModel.readBluetoothLaserShot(addr, onParsed) },
-            onCreateOffsetPlacemark = { res, shot ->
-                showLaserDialog = false
-                viewModel.createLaserOffsetPlacemark(res, shot)
-            },
-            onDismiss = { showLaserDialog = false }
-        )
-    }
-
-    if (showTrackDialog) {
-        TrackRecorderDialog(
-            session = state.trackSession,
-            onStartOrResume = {
-                if (!gpsState.isTracking) onRequestGpsClick()
-                viewModel.startOrResumeTrack()
-            },
-            onPause = { viewModel.pauseTrack() },
-            onStopAndReset = { viewModel.resetTrack() },
-            onToggleAutoPause = { viewModel.setTrackAutoPause(it) },
-            onExportGpx = { viewModel.exportTrackGpx() },
-            onExportKml = { viewModel.exportTrackKml() },
-            onDismiss = { showTrackDialog = false }
-        )
-    }
-
     if (showGeofenceDialog) {
         val centerGeo = if (gpsState.hasFix) {
             com.geofield.maps.geopdf.GeoPoint(gpsState.latitude!!, gpsState.longitude!!, gpsState.altitude)
-        } else crosshairGeo
-        GeofenceHazardDialog(
+        } else crosshairGeo ?: com.geofield.maps.geopdf.GeoPoint(-2.55, 118.0)
+        UnsafeRadiusDialog(
             zones = state.hazardZones,
+            layers = state.kmlLayers,
             activeAlert = state.geofenceAlert,
-            kmlLayers = state.kmlLayers,
-            currentCenterGeo = centerGeo,
-            onAddCircleZone = { name, kind, c, r -> viewModel.addCircularHazardZone(name, kind, c, r) },
+            onAddCircularZone = { name, kind, r -> viewModel.addCircularHazardZone(name, kind, centerGeo, r) },
             onAddLayerZone = { layer, kind -> viewModel.addLayerHazardZone(layer, kind) },
             onToggleZone = { viewModel.toggleHazardZone(it) },
             onDeleteZone = { viewModel.deleteHazardZone(it) },
@@ -1275,14 +1241,44 @@ fun MapViewerScreen(
         )
     }
 
-    if (showOfflineCacheDialog) {
-        OfflineTileCacheDialog(
-            currentStyle = state.osmBasemapStyle,
-            progress = state.offlineCacheProgress,
-            cacheSizeMb = state.offlineCacheSizeMb,
-            onStartDownload = { style, minZ, maxZ -> viewModel.downloadOfflineTiles(style, minZ, maxZ) },
-            onClearCache = { viewModel.clearOfflineTileCache() },
-            onDismiss = { showOfflineCacheDialog = false }
+    if (showBasemapDialog) {
+        AlertDialog(
+            onDismissRequest = { showBasemapDialog = false },
+            title = { Text("Peta Dasar", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    com.geofield.maps.osm.OsmBasemapStyle.entries.forEach { style ->
+                        val selected = state.osmBasemapStyle == style
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.selectOsmBasemap(style)
+                                    showBasemapDialog = false
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = style.label,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                )
+                                if (selected) {
+                                    Text("Aktif", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBasemapDialog = false }) { Text("Tutup") }
+            }
         )
     }
 

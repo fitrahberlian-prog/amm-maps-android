@@ -103,6 +103,8 @@ fun MapLibraryScreen(
     var showCreateOsmDialog by remember { mutableStateOf(false) }
     var showWearDialog by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    val shortVer = remember(ctx) { ctx.shortVersionLabel() }
 
     Scaffold(
         topBar = {
@@ -119,7 +121,7 @@ fun MapLibraryScreen(
                         Spacer(Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "AMM Maps v3.0",
+                                text = "AMM Maps v$shortVer",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold
                             )
@@ -142,7 +144,7 @@ fun MapLibraryScreen(
                     TextButton(onClick = { showCreateOsmDialog = true }) {
                         Icon(
                             imageVector = Icons.Default.Public,
-                            contentDescription = "Tambah Peta OSM",
+                            contentDescription = "Peta OSM",
                             tint = Color.White,
                             modifier = Modifier.size(18.dp)
                         )
@@ -156,7 +158,7 @@ fun MapLibraryScreen(
                                 AppThemeMode.LIGHT -> Icons.Default.LightMode
                                 AppThemeMode.DARK -> Icons.Default.DarkMode
                             },
-                            contentDescription = "Tema Tampilan (${themeMode.label})",
+                            contentDescription = "Tema Tampilan",
                             tint = if (isDarkTheme) Color(0xFFFDE047) else Color.White
                         )
                     }
@@ -168,7 +170,7 @@ fun MapLibraryScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Watch,
-                            contentDescription = "Sinkronisasi Wear OS",
+                            contentDescription = "Wear OS",
                             tint = if (wearStatus.isConnected) Color(0xFF4ADE80) else Color.White
                         )
                     }
@@ -204,6 +206,7 @@ fun MapLibraryScreen(
                 }
                 maps.isEmpty() -> {
                     EmptyLibraryState(
+                        shortVer = shortVer,
                         onImportPdfClick = onImportPdfClick,
                         onCreateOsmClick = { showCreateOsmDialog = true },
                         modifier = Modifier.align(Alignment.Center)
@@ -221,7 +224,7 @@ fun MapLibraryScreen(
                     ) {
                         item {
                             Text(
-                                text = "Daftar Peta Tersimpan (${maps.size})",
+                                text = "Daftar Peta (${maps.size})",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 fontWeight = FontWeight.SemiBold,
@@ -237,7 +240,7 @@ fun MapLibraryScreen(
                         }
                         item {
                             Text(
-                                text = "AMM Maps v3.0.0 • PT Antareja Mahada Makmur • Fitra Berlian",
+                                text = "AMM Maps v$shortVer • PT Antareja Mahada Makmur",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
@@ -442,23 +445,31 @@ fun WearSyncDialog(
     )
 }
 
+fun android.content.Context.shortVersionLabel(): String {
+    val raw = runCatching {
+        packageManager.getPackageInfo(packageName, 0).versionName
+    }.getOrNull().orEmpty().ifBlank { "5.1.0" }
+    val parts = raw.split(".")
+    return if (parts.size >= 3 && parts.last() == "0") {
+        parts.dropLast(1).joinToString(".")
+    } else raw
+}
+
 @Composable
 fun AboutAppDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val appVersion = "5.0.0"
+    val shortVer = remember(context) { context.shortVersionLabel() }
 
     fun sendFeedbackEmail() {
-        val subject = "Masukan AMM Maps Android v$appVersion"
+        val subject = "Masukan AMM Maps Android v$shortVer"
         val body = buildString {
-            appendLine("Halo Fitra Berlian (Pengembang AMM Maps),")
+            appendLine("Halo Fitra Berlian,")
             appendLine()
-            appendLine("Versi Aplikasi: AMM Maps v$appVersion (Android)")
+            appendLine("Versi: AMM Maps v$shortVer (Android)")
             appendLine("Perangkat: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})")
             appendLine()
-            appendLine("Masukan / Perbaikan / Fitur yang Diharapkan:")
+            appendLine("Masukan / Perbaikan:")
             appendLine("- ")
-            appendLine()
-            append("(Lampirkan screenshot kendala aplikasi jika ada)")
         }
         val mailtoUri = Uri.parse(
             "mailto:fitraberlian2@gmail.com?subject=${Uri.encode(subject)}&body=${Uri.encode(body)}"
@@ -469,11 +480,11 @@ fun AboutAppDialog(onDismiss: () -> Unit) {
             putExtra(Intent.EXTRA_TEXT, body)
         }
         try {
-            context.startActivity(Intent.createChooser(intent, "Kirim Masukan via Email"))
+            context.startActivity(Intent.createChooser(intent, "Kirim Masukan"))
         } catch (_: Exception) {
             Toast.makeText(
                 context,
-                "Aplikasi email tidak ditemukan. Hubungi: fitraberlian2@gmail.com",
+                "Email tidak ditemukan: fitraberlian2@gmail.com",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -490,60 +501,25 @@ fun AboutAppDialog(onDismiss: () -> Unit) {
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.amm_maps_logo),
-                    contentDescription = "AMM Maps Logo",
+                    contentDescription = "AMM Maps",
                     modifier = Modifier
-                        .size(96.dp)
-                        .clip(RoundedCornerShape(20.dp))
+                        .size(88.dp)
+                        .clip(RoundedCornerShape(18.dp))
                 )
                 Text(
-                    text = "AMM Maps",
-                    style = MaterialTheme.typography.headlineSmall,
+                    text = "AMM Maps v$shortVer",
+                    style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Versi $appVersion (Android + Wear OS)",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    text = "PT Antareja Mahada Makmur",
+                    style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold
                 )
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = "Perusahaan",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "PT Antareja Mahada Makmur (AMM)",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Pengembang / Developer",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "Fitra Berlian",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
                 Text(
-                    text = "Aplikasi peta lapangan untuk GeoPDF, OSM, KMZ/KML, dan DXF.",
+                    text = "Developer: Fitra Berlian",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
+                    color = MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.height(4.dp))
                 OutlinedButton(
@@ -552,7 +528,7 @@ fun AboutAppDialog(onDismiss: () -> Unit) {
                 ) {
                     Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Kirim Masukan ke Pengembang")
+                    Text("Kirim Masukan")
                 }
             }
         },
@@ -564,6 +540,7 @@ fun AboutAppDialog(onDismiss: () -> Unit) {
 
 @Composable
 private fun EmptyLibraryState(
+    shortVer: String,
     onImportPdfClick: () -> Unit,
     onCreateOsmClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -578,36 +555,29 @@ private fun EmptyLibraryState(
             painter = painterResource(id = R.drawable.amm_maps_logo),
             contentDescription = "AMM Maps",
             modifier = Modifier
-                .size(104.dp)
-                .clip(RoundedCornerShape(22.dp))
+                .size(96.dp)
+                .clip(RoundedCornerShape(20.dp))
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Text(
-            text = "AMM Maps v3.0",
+            text = "AMM Maps v$shortVer",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "PT Antareja Mahada Makmur • Fitra Berlian",
+            text = "PT Antareja Mahada Makmur",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.primary,
             fontWeight = FontWeight.SemiBold
         )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = "Impor GeoPDF atau buat peta OSM untuk memulai.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center
-        )
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(20.dp))
         Button(
             onClick = onImportPdfClick,
             modifier = Modifier.fillMaxWidth()
         ) {
             Icon(Icons.Default.Add, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("Impor File GeoPDF")
+            Text("Impor GeoPDF")
         }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(
@@ -616,7 +586,7 @@ private fun EmptyLibraryState(
         ) {
             Icon(Icons.Default.Public, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("Tambah Peta OSM (Tanpa PDF)")
+            Text("Peta OSM")
         }
     }
 }

@@ -116,18 +116,17 @@ data class MapUiState(
     // Location Source (Internal Phone GPS + Barometer vs External RTK Mock vs Built-in NTRIP/BT RTK)
     val locationSourceMode: com.geofield.maps.location.LocationSourceMode = com.geofield.maps.location.LocationSourceMode.PHONE_GPS,
 
-    // v5.0.0 Field Pro Features
+    // v5.1.0 Field Features
     val showMapLabels: Boolean = true,
     val autoWatermarkEnabled: Boolean = true,
-    val trackSession: com.geofield.maps.field.TrackSession = com.geofield.maps.field.TrackSession(),
     val hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
     val geofenceAlert: com.geofield.maps.field.GeofenceAlertState? = null,
+    val unsafeRadiusMuted: Boolean = false,
     val ntripConfig: com.geofield.maps.location.NtripConfig = com.geofield.maps.location.NtripConfig(),
     val ntripStatus: com.geofield.maps.location.NtripClientStatus = com.geofield.maps.location.NtripClientStatus(),
+    val rtkVoiceEnabled: Boolean = true,
     val stakeoutVoiceEnabled: Boolean = true,
-    val showBullseyeMode: Boolean = false,
-    val offlineCacheProgress: com.geofield.maps.osm.OfflineCacheProgress? = null,
-    val offlineCacheSizeMb: Double = 0.0
+    val showBullseyeMode: Boolean = false
 ) {
     fun visiblePlacemarks(): List<UserPlacemark> {
         val visibleLayerIds = kmlLayers.filter { it.isVisible }.map { it.id }.toSet()
@@ -176,7 +175,6 @@ sealed interface UiEvent {
         val destination: ExportDestination = ExportDestination.OTHER_PLATFORMS
     ) : UiEvent
     data object OpenMockLocationSettings : UiEvent
-    data object LaunchRemoteCamera : UiEvent
 }
 
 class MapViewModel(application: Application) : AndroidViewModel(application) {
@@ -185,7 +183,6 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private val locationTracker = LocationTracker(application)
     private val compassTracker = com.geofield.maps.location.CompassTracker(application)
     private val wearSyncManager = PhoneWearSyncManager(application)
-    private val osmTileManager = com.geofield.maps.osm.OsmTileManager(application)
     private val stakeoutVoiceCoach = StakeoutVoiceCoach(application)
     private val ntripClient = com.geofield.maps.location.NtripGnssClient(application) { fix ->
         locationTracker.injectExternalNmeaFix(fix)
@@ -206,6 +203,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             locationSourceMode = initialLocationSource,
             showMapLabels = prefs.getBoolean("show_map_labels", true),
             autoWatermarkEnabled = prefs.getBoolean("auto_watermark", true),
+            rtkVoiceEnabled = prefs.getBoolean("rtk_voice_enabled", true),
             stakeoutVoiceEnabled = prefs.getBoolean("stakeout_voice", true)
         )
     )
@@ -215,6 +213,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     val compassState: StateFlow<com.geofield.maps.location.CompassState> = compassTracker.state
 
     private var lastGeofenceWatchPushMs = 0L
+    private var lastSpokenRtkQuality: com.geofield.maps.location.RtkFixQuality? = null
 
     fun startCompass() = compassTracker.start()
     fun stopCompass() = compassTracker.stop()
@@ -268,21 +267,47 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         locationTracker.setLocationSourceMode(initialLocationSource)
         refreshLibrary()
         refreshWearStatus()
-        refreshOfflineCacheSize()
         observeWearEvents()
         observeNtripAndLiveFieldEngines()
     }
 
     private fun observeNtripAndLiveFieldEngines() {
+        // 1) Observe Stonex NTRIP RTK status + speak Fix/Float/Single changes when TTS enabled
         viewModelScope.launch {
             ntripClient.status.collect { st ->
                 _uiState.update { it.copy(ntripStatus = st) }
+                val q = st.latestFix?.fixQuality
+                if (q != null && q != lastSpokenRtkQuality) {
+                    lastSpokenRtkQuality = q
+                    if (_uiState.value.rtkVoiceEnabled) {
+                        stakeoutVoiceCoach.speakRtkStatus(q)
+                    }
+                }
             }
         }
+
+        // 2) Repeating Unsafe Radius alert loop (long vibration + TTS "Anda berada di zona tidak aman")
+        viewModelScope.launch {
+            while (true) {
+                delay(5200L)
+                val st = _uiState.value
+                val alert = st.geofenceAlert
+                if (alert != null && alert.isInside && !st.unsafeRadiusMuted) {
+                    stakeoutVoiceCoach.speakUnsafeRadiusAlert()
+                    wearSyncManager.sendGeofenceAlertToWatch(
+                        zoneName = alert.zoneName,
+                        kindLabel = alert.kind.label,
+                        isInside = true,
+                        distanceMeters = 0.0
+                    )
+                }
+            }
+        }
+
+        // 3) Live GPS Stakeout guidance + Unsafe Radius evaluation
         viewModelScope.launch {
             gpsState.collect { gps ->
                 val state = _uiState.value
-                // 1) Live Stakeout Voice Coach + Haptics
                 if (state.stakeoutTarget != null && gps.hasFix) {
                     stakeoutVoiceCoach.updateGuidance(
                         enabled = state.stakeoutVoiceEnabled,
@@ -292,44 +317,6 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // 2) Live Track Recording (with optional Auto-Pause)
-                val trk = state.trackSession
-                if (trk.isRecording && !trk.isPaused && gps.hasFix) {
-                    val lat = gps.latitude!!
-                    val lon = gps.longitude!!
-                    val speed = gps.speedMps
-                    val autoPaused = trk.autoPauseEnabled && speed != null && speed < 0.4f && trk.points.isNotEmpty()
-                    if (autoPaused) {
-                        if (!trk.isAutoPausedNow) {
-                            _uiState.update { it.copy(trackSession = it.trackSession.copy(isAutoPausedNow = true)) }
-                        }
-                    } else {
-                        val last = trk.points.lastOrNull()
-                        val moved = if (last == null) 999.0 else com.geofield.maps.geopdf.GeoMath.distanceMeters(
-                            GeoPoint(last.latitude, last.longitude),
-                            GeoPoint(lat, lon)
-                        )
-                        if (moved >= 2.0) {
-                            val pt = com.geofield.maps.field.TrackPoint(
-                                latitude = lat,
-                                longitude = lon,
-                                altitude = gps.altitude,
-                                accuracyMeters = gps.accuracyMeters,
-                                speedMps = speed
-                            )
-                            _uiState.update {
-                                it.copy(
-                                    trackSession = it.trackSession.copy(
-                                        isAutoPausedNow = false,
-                                        points = it.trackSession.points + pt
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 3) Live Geofencing / Hazard Zone evaluation
                 if (gps.hasFix && state.hazardZones.isNotEmpty()) {
                     val alert = com.geofield.maps.field.GeofenceHazardEngine.evaluate(
                         userGeo = GeoPoint(gps.latitude!!, gps.longitude!!, gps.altitude),
@@ -338,24 +325,33 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     val prev = state.geofenceAlert
                     if (alert != prev) {
-                        _uiState.update { it.copy(geofenceAlert = alert) }
+                        val leavingUnsafe = prev?.isInside == true && alert?.isInside != true
+                        _uiState.update {
+                            it.copy(
+                                geofenceAlert = alert,
+                                unsafeRadiusMuted = if (leavingUnsafe) false else it.unsafeRadiusMuted
+                            )
+                        }
                     }
-                    if (alert != null) {
+                    if (alert != null && alert.isInside) {
+                        if (prev?.isInside != true && !_uiState.value.unsafeRadiusMuted) {
+                            stakeoutVoiceCoach.speakUnsafeRadiusAlert()
+                        }
                         val now = System.currentTimeMillis()
-                        if (now - lastGeofenceWatchPushMs > 8000L) {
+                        if (now - lastGeofenceWatchPushMs > 6000L) {
                             lastGeofenceWatchPushMs = now
                             launch {
                                 wearSyncManager.sendGeofenceAlertToWatch(
                                     zoneName = alert.zoneName,
                                     kindLabel = alert.kind.label,
-                                    isInside = alert.isInside,
-                                    distanceMeters = alert.distanceToEdgeMeters
+                                    isInside = true,
+                                    distanceMeters = 0.0
                                 )
                             }
                         }
                     }
                 } else if (state.geofenceAlert != null) {
-                    _uiState.update { it.copy(geofenceAlert = null) }
+                    _uiState.update { it.copy(geofenceAlert = null, unsafeRadiusMuted = false) }
                 }
             }
         }
@@ -395,26 +391,6 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         }
-                    }
-                    is PhoneWearEvent.RemoteCameraRequested -> {
-                        val gps = gpsState.value
-                        val lat = gps.latitude ?: _uiState.value.osmCrosshairGeo.latitude
-                        val lon = gps.longitude ?: _uiState.value.osmCrosshairGeo.longitude
-                        _uiState.update {
-                            it.copy(
-                                editingPlacemarkDraft = PlacemarkDraft(
-                                    title = event.pointTitle,
-                                    oreGrade = event.grade,
-                                    symbolId = if (event.grade.equals("Hazard", ignoreCase = true)) "Alert" else "red_pin",
-                                    latitude = lat,
-                                    longitude = lon,
-                                    altitude = gps.altitude,
-                                    gpsAccuracyMeters = gps.accuracyMeters
-                                )
-                            )
-                        }
-                        _events.tryEmit(UiEvent.LaunchRemoteCamera)
-                        emitToast("Pemicu kamera dari Wear OS: ${event.pointTitle}")
                     }
                     is PhoneWearEvent.SyncRequested -> {
                         syncActiveMapToWatch(forcePushImage = true)
@@ -651,6 +627,11 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- OSM Basemap Switcher ---
+
+    fun selectOsmBasemap(style: OsmBasemapStyle) {
+        _uiState.update { it.copy(osmBasemapStyle = style) }
+        emitToast("Peta dasar: ${style.label}")
+    }
 
     fun cycleOsmBasemap() {
         val styles = OsmBasemapStyle.entries
@@ -1178,6 +1159,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     // --- Stakeout / Cari Koordinat (XY) ---
 
     fun startStakeout(target: com.geofield.maps.geopdf.StakeoutTarget) {
+        compassTracker.start()
         _uiState.update {
             it.copy(
                 stakeoutTarget = target,
@@ -1388,72 +1370,62 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleBullseyeMode() {
-        _uiState.update { it.copy(showBullseyeMode = !it.showBullseyeMode) }
+        val next = !_uiState.value.showBullseyeMode
+        if (next) compassTracker.start()
+        _uiState.update { it.copy(showBullseyeMode = next) }
     }
 
-    // Track Recorder
-    fun startOrResumeTrack() {
-        locationTracker.startTracking()
-        _uiState.update { state ->
-            val cur = state.trackSession
-            val next = if (!cur.isRecording) {
-                com.geofield.maps.field.TrackSession(
-                    isRecording = true,
-                    isPaused = false,
-                    autoPauseEnabled = cur.autoPauseEnabled
+    fun setRtkVoiceEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("rtk_voice_enabled", enabled).apply()
+        _uiState.update { it.copy(rtkVoiceEnabled = enabled) }
+        emitToast(if (enabled) "Suara status RTK: Aktif" else "Suara status RTK: Nonaktif")
+    }
+
+    fun toggleUnsafeRadiusMute() {
+        val next = !_uiState.value.unsafeRadiusMuted
+        if (next) stakeoutVoiceCoach.stopSpeaking()
+        _uiState.update { it.copy(unsafeRadiusMuted = next) }
+    }
+
+    // Long-Press Drag-to-Move Pin (Auto-save immediately)
+    fun movePlacemarkOnPdf(pm: UserPlacemark, newPagePoint: PagePoint) {
+        val map = _uiState.value.activeMap ?: return
+        val newGeo = if (map.transform.isGeoreferenced) {
+            map.transform.pageToGeo(newPagePoint.x, newPagePoint.y)
+        } else null
+        val updated = pm.copy(
+            latitude = newGeo?.latitude ?: pm.latitude,
+            longitude = newGeo?.longitude ?: pm.longitude,
+            pageX = newPagePoint.x,
+            pageY = newPagePoint.y
+        )
+        persistMovedPlacemark(updated)
+    }
+
+    fun movePlacemarkOnOsm(pm: UserPlacemark, newGeo: GeoPoint) {
+        val updated = pm.copy(
+            latitude = newGeo.latitude,
+            longitude = newGeo.longitude
+        )
+        persistMovedPlacemark(updated)
+    }
+
+    private fun persistMovedPlacemark(updated: UserPlacemark) {
+        viewModelScope.launch {
+            repository.savePlacemark(updated)
+            val list = repository.getPlacemarks(updated.mapId)
+            _uiState.update {
+                it.copy(
+                    placemarks = list,
+                    selectedPlacemark = if (it.selectedPlacemark?.id == updated.id) updated else it.selectedPlacemark
                 )
-            } else {
-                cur.copy(isRecording = true, isPaused = false, isAutoPausedNow = false)
             }
-            state.copy(trackSession = next)
-        }
-        emitToast("Perekaman jejak GPS aktif")
-    }
-
-    fun pauseTrack() {
-        _uiState.update { it.copy(trackSession = it.trackSession.copy(isPaused = true)) }
-        emitToast("Perekaman jejak dijeda")
-    }
-
-    fun resetTrack() {
-        val autoP = _uiState.value.trackSession.autoPauseEnabled
-        _uiState.update { it.copy(trackSession = com.geofield.maps.field.TrackSession(autoPauseEnabled = autoP)) }
-        emitToast("Jejak direset")
-    }
-
-    fun setTrackAutoPause(enabled: Boolean) {
-        _uiState.update { it.copy(trackSession = it.trackSession.copy(autoPauseEnabled = enabled)) }
-    }
-
-    fun exportTrackGpx() {
-        val session = _uiState.value.trackSession
-        if (session.points.size < 2) {
-            emitToast("Minimal 2 titik track untuk ekspor GPX")
-            return
-        }
-        viewModelScope.launch {
-            val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
-            val safe = session.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val file = com.geofield.maps.field.TrackExporter.exportGpx(session, File(dir, "$safe.gpx"))
-            _events.tryEmit(UiEvent.ShareFile(file, "application/gpx+xml", ExportDestination.OTHER_PLATFORMS))
+            syncActiveMapToWatch()
+            emitToast("Posisi pin diperbarui")
         }
     }
 
-    fun exportTrackKml() {
-        val session = _uiState.value.trackSession
-        if (session.points.size < 2) {
-            emitToast("Minimal 2 titik track untuk ekspor KML")
-            return
-        }
-        viewModelScope.launch {
-            val dir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
-            val safe = session.name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val file = com.geofield.maps.field.TrackExporter.exportKml(session, File(dir, "$safe.kml"))
-            _events.tryEmit(UiEvent.ShareFile(file, "application/vnd.google-earth.kml+xml", ExportDestination.OTHER_PLATFORMS))
-        }
-    }
-
-    // Geofencing Hazard Zones
+    // Radius Tidak Aman
     fun addCircularHazardZone(name: String, kind: com.geofield.maps.field.HazardZoneKind, center: GeoPoint, radiusMeters: Double) {
         val z = com.geofield.maps.field.HazardZone(
             name = name,
@@ -1462,7 +1434,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             radiusMeters = radiusMeters
         )
         _uiState.update { it.copy(hazardZones = it.hazardZones + z) }
-        emitToast("Zona bahaya \"$name\" (${radiusMeters.toInt()}m) aktif")
+        emitToast("Radius tidak aman \"$name\" (${radiusMeters.toInt()} m) aktif")
     }
 
     fun addLayerHazardZone(layer: KmlLayerRecord, kind: com.geofield.maps.field.HazardZoneKind) {
@@ -1472,7 +1444,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             sourceLayerId = layer.id
         )
         _uiState.update { it.copy(hazardZones = it.hazardZones + z) }
-        emitToast("Layer \"${layer.name}\" ditandai sebagai Zona Bahaya")
+        emitToast("Layer \"${layer.name}\" ditandai tidak aman")
     }
 
     fun toggleHazardZone(zoneId: String) {
@@ -1487,114 +1459,28 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Built-in NTRIP / Bluetooth RTK Client
+    // Stonex NTRIP / Bluetooth RTK Client
     fun listPairedBluetoothDevices(): List<Pair<String, String>> = ntripClient.listPairedBluetoothDevices()
 
+    suspend fun fetchNtripMountpoints(
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        ntripVersion: String
+    ): Result<List<String>> = ntripClient.fetchMountpointList(host, port, username, password, ntripVersion)
+
     fun connectNtripRtk(config: com.geofield.maps.location.NtripConfig) {
+        lastSpokenRtkQuality = null
         _uiState.update { it.copy(ntripConfig = config) }
         setLocationSourceMode(com.geofield.maps.location.LocationSourceMode.EXTERNAL_NTRIP_BT, openSettingsIfExternal = false)
         ntripClient.connect(config)
     }
 
     fun disconnectNtripRtk() {
+        lastSpokenRtkQuality = null
         ntripClient.disconnect()
-        emitToast("Koneksi NTRIP/RTK diputuskan")
-    }
-
-    // Bluetooth Laser Rangefinder Offset
-    fun readBluetoothLaserShot(address: String, onParsed: (com.geofield.maps.field.LaserMeasurement) -> Unit) {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val res = ntripClient.readSingleBluetoothLaserShot(address)
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                res.onSuccess { line ->
-                    val parsed = com.geofield.maps.field.LaserOffsetMath.parseNmeaLaserSentence(line)
-                    if (parsed != null) {
-                        onParsed(parsed)
-                    } else {
-                        emitToast("Format laser tidak dikenali: ${line.take(40)}")
-                    }
-                }.onFailure {
-                    emitToast("Gagal membaca laser Bluetooth: ${it.message}")
-                }
-            }
-        }
-    }
-
-    fun createLaserOffsetPlacemark(
-        result: com.geofield.maps.field.LaserOffsetResult,
-        shot: com.geofield.maps.field.LaserMeasurement
-    ) {
-        val map = _uiState.value.activeMap ?: return
-        val gp = result.targetGeoPoint
-        val pagePt = if (!map.isOsmMap && map.transform.isGeoreferenced) {
-            map.transform.geoToPage(gp.latitude, gp.longitude)
-        } else null
-        val desc = String.format(
-            java.util.Locale.US,
-            "Offset Laser: SD %.2fm | Az %.1f° | Slope %.1f° | HD %.2fm | ΔZ %+.2fm",
-            shot.slopeDistanceM, shot.azimuthDeg, shot.inclinationDeg,
-            result.horizontalDistanceM, result.deltaElevationM
-        )
-        _uiState.update {
-            it.copy(
-                editingPlacemarkDraft = PlacemarkDraft(
-                    title = "Laser Offset #${it.placemarks.size + 1}",
-                    description = desc,
-                    category = "Pit Survey",
-                    symbolId = "blue_pin",
-                    colorHex = "#2196F3",
-                    attributes = mapOf(
-                        "_template" to com.geofield.maps.field.FieldFormTemplate.PIT_SURVEY.id,
-                        "Laser_SD_m" to String.format(java.util.Locale.US, "%.2f", shot.slopeDistanceM),
-                        "Laser_Az_deg" to String.format(java.util.Locale.US, "%.1f", shot.azimuthDeg),
-                        "Laser_Inc_deg" to String.format(java.util.Locale.US, "%.1f", shot.inclinationDeg)
-                    ),
-                    latitude = gp.latitude,
-                    longitude = gp.longitude,
-                    altitude = gp.altitude,
-                    pageX = pagePt?.x,
-                    pageY = pagePt?.y
-                )
-            )
-        }
-    }
-
-    // Offline Basemap Tile Caching
-    fun refreshOfflineCacheSize() {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val mb = osmTileManager.getCacheSizeBytes() / (1024.0 * 1024.0)
-            _uiState.update { it.copy(offlineCacheSizeMb = mb) }
-        }
-    }
-
-    fun downloadOfflineTiles(style: OsmBasemapStyle, minZoom: Int, maxZoom: Int) {
-        val state = _uiState.value
-        val center = when {
-            state.activeMap?.isOsmMap == true -> state.osmCrosshairGeo
-            gpsState.value.hasFix -> GeoPoint(gpsState.value.latitude!!, gpsState.value.longitude!!)
-            state.activeMap?.transform?.centerGeo() != null -> state.activeMap.transform.centerGeo()!!
-            else -> GeoPoint(-2.55, 118.0)
-        }
-        viewModelScope.launch {
-            val count = osmTileManager.downloadRegionTiles(
-                style = style,
-                center = center,
-                minZoom = minZoom,
-                maxZoom = maxZoom
-            ) { prog ->
-                _uiState.update { it.copy(offlineCacheProgress = prog) }
-            }
-            refreshOfflineCacheSize()
-            emitToast("$count tile offline (${style.label}) tersimpan untuk area pit!")
-        }
-    }
-
-    fun clearOfflineTileCache() {
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            osmTileManager.clearDiskCache()
-            _uiState.update { it.copy(offlineCacheSizeMb = 0.0, offlineCacheProgress = null) }
-            emitToast("Cache tile offline dibersihkan")
-        }
+        emitToast("Koneksi RTK diputuskan")
     }
 
     private fun emitToast(msg: String) {

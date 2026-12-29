@@ -25,7 +25,7 @@ class AmmMapsTileService : TileService() {
         val prefs = applicationContext.getSharedPreferences("amm_wear_prefs", Context.MODE_PRIVATE)
         val utmLine = prefs.getString("tile_last_utm", "Ketuk untuk kunci GPS") ?: "Ketuk untuk kunci GPS"
         val elevLine = prefs.getString("tile_last_elev", "RL —") ?: "RL —"
-        val mapName = prefs.getString("tile_last_map", "AMM Maps v5.0") ?: "AMM Maps v5.0"
+        val mapName = prefs.getString("tile_last_map", "AMM Maps v5.1") ?: "AMM Maps v5.1"
 
         val launchApp = ActionBuilders.LaunchAction.Builder()
             .setAndroidActivity(

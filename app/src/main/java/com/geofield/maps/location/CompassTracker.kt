@@ -68,12 +68,12 @@ class CompassTracker(context: Context) : SensorEventListener {
             return
         }
         if (rotationSensor != null) {
-            sm.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_UI)
+            sm.registerListener(this, rotationSensor, SensorManager.SENSOR_DELAY_GAME)
         } else {
-            accelSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+            accelSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         }
         // Always listen to magnetometer so we receive real accuracy & µT interference readings
-        magSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_UI) }
+        magSensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         isStarted = true
     }
 

@@ -271,7 +271,7 @@ fun AvenzaSymbolPickerDialog(
             Column {
                 Text("Pilih Simbol Avenza", fontWeight = FontWeight.Bold)
                 Text(
-                    text = "42 simbol kompatibel lintas perangkat dengan Avenza Maps iOS",
+                    text = "Kompatibel Avenza Maps",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -681,7 +681,7 @@ fun PlacemarkEditorDialog(
 
                 // Avenza Symbol selector card
                 Text(
-                    text = "Simbol Avenza (Kompatibel iOS)",
+                    text = "Simbol Avenza",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -780,7 +780,8 @@ fun PlacemarkEditorDialog(
                         Text("Galeri")
                     }
                 }
-                if (photoBitmap != null) {
+                if (photoBitmap != null && draft.photoPath != null) {
+                    var showZoomPhoto by remember { mutableStateOf(false) }
                     Box(modifier = Modifier.fillMaxWidth()) {
                         Image(
                             bitmap = photoBitmap.asImageBitmap(),
@@ -790,6 +791,7 @@ fun PlacemarkEditorDialog(
                                 .fillMaxWidth()
                                 .height(140.dp)
                                 .clip(RoundedCornerShape(10.dp))
+                                .clickable { showZoomPhoto = true }
                         )
                         IconButton(
                             onClick = onRemovePhoto,
@@ -801,6 +803,13 @@ fun PlacemarkEditorDialog(
                         ) {
                             Icon(Icons.Default.Close, "Hapus Foto", tint = Color.White, modifier = Modifier.size(16.dp))
                         }
+                    }
+                    if (showZoomPhoto) {
+                        FullscreenPhotoZoomDialog(
+                            photoPath = draft.photoPath,
+                            title = title.ifBlank { "Foto Lapangan" },
+                            onDismiss = { showZoomPhoto = false }
+                        )
                     }
                 }
 
@@ -1233,16 +1242,57 @@ fun PlacemarkDetailSheet(
                 }
             }
 
-            if (photoBitmap != null) {
-                Image(
-                    bitmap = photoBitmap.asImageBitmap(),
-                    contentDescription = placemark.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(180.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                )
+            if (photoBitmap != null && placemark.photoPath != null) {
+                var showZoomPhoto by remember { mutableStateOf(false) }
+                val ctx = LocalContext.current
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        Image(
+                            bitmap = photoBitmap.asImageBitmap(),
+                            contentDescription = placemark.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(180.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { showZoomPhoto = true }
+                        )
+                        Surface(
+                            color = Color(0xAA000000),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = "Ketuk perbesar",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val ok = savePhotoToGallery(ctx, placemark.photoPath, placemark.title)
+                            android.widget.Toast.makeText(
+                                ctx,
+                                if (ok) "Foto tersimpan ke Galeri" else "Gagal menyimpan foto",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Simpan Foto ke Galeri")
+                    }
+                }
+                if (showZoomPhoto) {
+                    FullscreenPhotoZoomDialog(
+                        photoPath = placemark.photoPath,
+                        title = placemark.title,
+                        onDismiss = { showZoomPhoto = false }
+                    )
+                }
             }
 
             if (isGeoreferenced) {
@@ -1785,8 +1835,8 @@ fun ElevationCalibrationDialog(
                         verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         InfoRow(
-                            "Sensor Barometer HP",
-                            if (gpsState.hasBarometer) "Didukung ✓ (kalibrasi otomatis via GPS)" else "Tidak tersedia (menggunakan GPS)"
+                            "Sensor Barometer",
+                            if (gpsState.hasBarometer) "Tersedia" else "Tidak tersedia"
                         )
                         gpsState.rawGpsAltitude?.let { raw ->
                             InfoRow("Elevasi GPS Mentah", String.format(Locale.US, "%.1f m", raw))

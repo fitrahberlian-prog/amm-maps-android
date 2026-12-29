@@ -87,10 +87,9 @@ data class WearUiState(
     val draftAssayCenti: Int? = null,
     // Active navigation target
     val navTarget: SyncedPoint? = null,
-    // v5.0 Pit Safety & Glove Quick Tagging
+    // v5.1 Unsafe Radius & Quick Tap
     val geofenceAlert: com.geofield.maps.wear.sync.WearGeofenceAlert? = null,
-    val hapticRadarEnabled: Boolean = true,
-    val triggerPhoneCameraOnGloveTag: Boolean = true
+    val hapticRadarEnabled: Boolean = true
 ) {
     val draftSymbol: WearSymbolChoice get() = WearFieldChoices.symbols[draftSymbolIdx % WearFieldChoices.symbols.size]
     val draftGrade: String get() = WearFieldChoices.grades[draftGradeIdx % WearFieldChoices.grades.size]
@@ -120,8 +119,23 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
 
     private var watchForeground = false
     private var lastRadarPulseMs = 0L
+    private var watchTts: android.speech.tts.TextToSpeech? = null
+    private var watchTtsReady = false
 
     init {
+        runCatching {
+            watchTts = android.speech.tts.TextToSpeech(application.applicationContext) { status ->
+                if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                    val res = watchTts?.setLanguage(Locale("id", "ID"))
+                    watchTtsReady = (res != android.speech.tts.TextToSpeech.LANG_MISSING_DATA &&
+                        res != android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED)
+                    if (!watchTtsReady) {
+                        watchTts?.setLanguage(Locale.US)
+                        watchTtsReady = true
+                    }
+                }
+            }
+        }
         if (!initialBatterySaver) {
             syncClient.startListening()
         }
@@ -136,7 +150,6 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
             ) { gps, az, singleFix, map, link ->
                 SensorSyncTuple(gps, az, singleFix, map, link)
             }.collect { (gps, az, singleFix, map, link) ->
-                // Persist latest UTM/RL/Map for Wear OS Tile (swipe-left widget)
                 if (gps != null) {
                     val utm = com.geofield.maps.wear.geo.WearGeoMath.wgs84ToUtm(gps.latitude, gps.longitude)
                     val utmStr = String.format(Locale.US, "%d%s %.0fE %.0fN", utm.zone, if (utm.isSouthern) "S" else "N", utm.easting, utm.northing)
@@ -166,7 +179,6 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // v5.0 Haptic Stakeout Radar pulse when actively navigating to target
                 val cur = _uiState.value
                 val tgt = cur.navTarget
                 if (cur.screen == WearScreen.COMPASS_NAV && cur.hapticRadarEnabled && !cur.batterySaverEnabled && gps != null && tgt != null) {
@@ -181,6 +193,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(geofenceAlert = alert) }
                 if (alert != null) {
                     vibrateGeofenceSos()
+                    speakWatchUnsafeAlert()
                 }
             }
         }
@@ -611,18 +624,26 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(hapticRadarEnabled = !it.hapticRadarEnabled) }
     }
 
-    fun toggleTriggerPhoneCamera() {
-        _uiState.update { it.copy(triggerPhoneCameraOnGloveTag = !it.triggerPhoneCameraOnGloveTag) }
-    }
-
     fun dismissGeofenceAlert() {
+        runCatching { watchTts?.stop() }
         syncClient.dismissGeofenceAlert()
         _uiState.update { it.copy(geofenceAlert = null) }
     }
 
+    private fun speakWatchUnsafeAlert() {
+        if (!watchTtsReady) return
+        runCatching {
+            watchTts?.speak(
+                "Anda berada di zona tidak aman",
+                android.speech.tts.TextToSpeech.QUEUE_FLUSH,
+                null,
+                "amm_wear_unsafe"
+            )
+        }
+    }
+
     /**
-     * 1-Tap Glove-Friendly Quick Tag: logs GPS point with preset Grade/Hazard and optionally
-     * triggers remote camera shutter on the connected Android phone.
+     * Quick Tap: logs GPS point with preset Grade/Hazard directly from Wear OS.
      */
     fun quickGloveTag(presetLabel: String, symbolId: String) {
         val state = _uiState.value
@@ -638,7 +659,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
             val payload = WatchPointPayload(
                 mapId = state.mapState.mapId,
                 title = title,
-                description = "1-Tap Glove Tag dari Wear OS",
+                description = "Quick Tap Wear OS",
                 symbolId = symbolId,
                 oreGrade = grade,
                 miningMethod = "",
@@ -649,13 +670,9 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                 accuracyMeters = gps.accuracyMeters.takeIf { it > 0f }
             )
             val res = syncClient.sendPointToPhone(payload)
-            if (state.triggerPhoneCameraOnGloveTag) {
-                syncClient.sendRemoteCameraTrigger(title, grade)
-            }
             vibrateConfirm()
-            val camNote = if (state.triggerPhoneCameraOnGloveTag) " + Kamera HP" else ""
             showBanner(
-                if (res == PointSendResult.SENT_IMMEDIATELY) "$title tersimpan$camNote"
+                if (res == PointSendResult.SENT_IMMEDIATELY) "$title tersimpan"
                 else "$title antre kirim ke HP"
             )
         }
@@ -685,7 +702,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                 @Suppress("DEPRECATION")
                 ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             }
-            vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 260, 120, 260, 120, 420), -1))
+            vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 900, 250, 900), -1))
         }
     }
 
@@ -703,13 +720,16 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun vibrateConfirm() {
-        // Skip motor vibration in Battery Saver mode
         if (_uiState.value.batterySaverEnabled) return
         vibrateCustom(65L)
     }
 
     override fun onCleared() {
         super.onCleared()
+        runCatching {
+            watchTts?.stop()
+            watchTts?.shutdown()
+        }
         syncClient.stopListening()
         tracker.stopGps()
         tracker.stopBarometer()

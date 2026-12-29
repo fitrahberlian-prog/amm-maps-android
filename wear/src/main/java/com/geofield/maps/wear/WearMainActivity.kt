@@ -150,7 +150,6 @@ class WearMainActivity : ComponentActivity(), SensorEventListener {
                 onOpenQuickAdd = { viewModel.navigateTo(WearScreen.QUICK_ADD) },
                 onOpenGloveQuickTag = { viewModel.navigateTo(WearScreen.GLOVE_QUICK_TAG) },
                 onGloveTag = { label, sym -> viewModel.quickGloveTag(label, sym) },
-                onToggleTriggerPhoneCamera = { viewModel.toggleTriggerPhoneCamera() },
                 onToggleHapticRadar = { viewModel.toggleHapticRadar() },
                 onDismissGeofenceAlert = { viewModel.dismissGeofenceAlert() },
                 onOpenPointList = { viewModel.navigateTo(WearScreen.POINT_LIST) },

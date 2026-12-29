@@ -1,15 +1,15 @@
 package com.geofield.maps.ui
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,25 +18,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DirectionsWalk
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Sensors
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.Straighten
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SatelliteAlt
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -47,154 +41,185 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.geofield.maps.data.KmlLayerRecord
 import com.geofield.maps.field.GeofenceAlertState
 import com.geofield.maps.field.HazardZone
 import com.geofield.maps.field.HazardZoneKind
-import com.geofield.maps.field.LaserMeasurement
-import com.geofield.maps.field.LaserOffsetMath
-import com.geofield.maps.field.LaserOffsetResult
-import com.geofield.maps.field.TrackSession
-import com.geofield.maps.geopdf.GeoPoint
-import com.geofield.maps.geopdf.IndonesiaUtmZone
 import com.geofield.maps.location.NtripClientStatus
 import com.geofield.maps.location.NtripConfig
-import com.geofield.maps.osm.OfflineCacheProgress
-import com.geofield.maps.osm.OsmBasemapStyle
+import kotlinx.coroutines.launch
 import java.util.Locale
 
-// MARK: - 1. Built-in NTRIP / Bluetooth & TCP RTK GNSS Dialog
+// MARK: - 1. Klien NTRIP RTK Stonex Dialog (Android-Exclusive)
 
 @Composable
-fun NtripRtkSetupDialog(
+fun NtripRtkClientDialog(
     initialConfig: NtripConfig,
     status: NtripClientStatus,
-    pairedDevices: List<Pair<String, String>>,
+    rtkVoiceEnabled: Boolean,
+    pairedBtDevices: List<Pair<String, String>>,
+    onFetchMountpoints: suspend (String, Int, String, String, String) -> Result<List<String>>,
+    onToggleRtkVoice: (Boolean) -> Unit,
     onConnect: (NtripConfig) -> Unit,
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
     var transport by remember { mutableStateOf(initialConfig.roverTransport) }
-    var tcpHost by remember { mutableStateOf(initialConfig.roverTcpHost) }
-    var tcpPort by remember { mutableStateOf(initialConfig.roverTcpPort.toString()) }
-    var btAddr by remember { mutableStateOf(initialConfig.bluetoothDeviceAddress) }
-    var btName by remember { mutableStateOf(initialConfig.bluetoothDeviceName) }
-    var ntripHost by remember { mutableStateOf(initialConfig.host) }
-    var ntripPort by remember { mutableStateOf(initialConfig.port.toString()) }
+    var profileName by remember { mutableStateOf(initialConfig.profileName) }
+    var host by remember { mutableStateOf(initialConfig.host) }
+    var port by remember { mutableStateOf(initialConfig.port.toString()) }
+    var ntripVersion by remember { mutableStateOf(initialConfig.ntripVersion) }
     var mountpoint by remember { mutableStateOf(initialConfig.mountpoint) }
     var username by remember { mutableStateOf(initialConfig.username) }
     var password by remember { mutableStateOf(initialConfig.password) }
+    var ggaDelay by remember { mutableStateOf(initialConfig.ggaIntervalSec.toString()) }
+    var poleHeight by remember { mutableStateOf(String.format(Locale.US, "%.2f", initialConfig.poleHeightMeters)) }
+    var tcpHost by remember { mutableStateOf(initialConfig.roverTcpHost) }
+    var tcpPort by remember { mutableStateOf(initialConfig.roverTcpPort.toString()) }
+    var selectedBtName by remember { mutableStateOf(initialConfig.bluetoothDeviceName) }
+    var selectedBtAddr by remember { mutableStateOf(initialConfig.bluetoothDeviceAddress) }
+
+    var mountpoints by remember { mutableStateOf<List<String>>(emptyList()) }
+    var loadingMounts by remember { mutableStateOf(false) }
+    var mountMsg by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Sensors, null, tint = Color(0xFF059669))
-                Spacer(Modifier.width(8.dp))
-                Column {
-                    Text("Klien NTRIP & RTK GNSS Bawaan", fontWeight = FontWeight.Bold)
-                    Text(
-                        "Baca NMEA GGA/GST & kirim koreksi RTCM3 langsung",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.SatelliteAlt, null, tint = Color(0xFF059669))
+                Text("Klien RTK Stonex", fontWeight = FontWeight.Bold)
             }
         },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 510.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                // Live status card
+                // Live Fix Status Banner
+                val fix = status.latestFix
+                val badgeColor = if (fix != null) Color(fix.fixQuality.colorHex) else Color(0xFF475569)
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (status.isConnected) Color(0xFF064E3B) else MaterialTheme.colorScheme.surfaceVariant
+                    shape = RoundedCornerShape(12.dp),
+                    color = badgeColor.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            text = status.statusText,
-                            fontWeight = FontWeight.Bold,
-                            color = if (status.isConnected) Color(0xFFA7F3D0) else MaterialTheme.colorScheme.onSurface,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                        status.latestFix?.let { fx ->
-                            val accText = fx.hrmsMeters?.let { String.format(Locale.US, "HRMS ±%.1f cm", it * 100f) } ?: "—"
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                text = "Fix: ${fx.fixQuality.label} • Sat: ${fx.satellites} • $accText",
-                                fontFamily = FontFamily.Monospace,
+                                text = fix?.fixQuality?.shortBadge ?: if (status.isConnected) "TERHUBUNG" else "OFFLINE",
+                                color = badgeColor,
+                                fontWeight = FontWeight.ExtraBold,
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = if (status.isNtripStreaming) "RTCM ${status.rtcmBytesReceived / 1024} KB" else status.statusText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF6EE7B7)
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        if (status.isNtripStreaming) {
+                        if (fix != null) {
+                            val hrmsTxt = fix.hrmsMeters?.let {
+                                if (it < 1.0f) String.format(Locale.US, "%.1f cm", it * 100f)
+                                else String.format(Locale.US, "%.2f m", it)
+                            } ?: "-"
                             Text(
-                                text = "RTCM3 Stream aktif: ${status.rtcmBytesReceived / 1024} KB diterima",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFFFDE68A)
+                                text = "Sat: ${fix.satellites} • HDOP: ${fix.hdop ?: "-"} • HRMS: $hrmsTxt",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelSmall
                             )
                         }
                     }
                 }
 
-                Text("Koneksi Rover GNSS:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                // TTS RTK Fix / Float / Single Toggle
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Default.VolumeUp, null, modifier = Modifier.size(18.dp), tint = Color(0xFF059669))
+                            Text("Suara Status RTK", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                        }
+                        Switch(checked = rtkVoiceEnabled, onCheckedChange = onToggleRtkVoice)
+                    }
+                }
+
+                // Rover Connection Mode (Bluetooth SPP Stonex / TCP)
+                Text("Koneksi Rover Stonex", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = transport == "BLUETOOTH",
                         onClick = { transport = "BLUETOOTH" },
-                        label = { Text("Bluetooth SPP") }
+                        label = { Text("Bluetooth SPP") },
+                        leadingIcon = { Icon(Icons.Default.Bluetooth, null, modifier = Modifier.size(16.dp)) }
                     )
                     FilterChip(
                         selected = transport == "TCP",
                         onClick = { transport = "TCP" },
-                        label = { Text("Wi-Fi / TCP Rover") }
+                        label = { Text("TCP / Wi-Fi") }
                     )
                 }
 
                 if (transport == "BLUETOOTH") {
-                    if (pairedDevices.isEmpty()) {
+                    if (pairedBtDevices.isEmpty()) {
                         Text(
-                            "Tidak ada perangkat Bluetooth terpasang (atau izin Bluetooth belum diberikan). Pasangkan rover (Emlid/CHCNAV/ComNav/South) di Pengaturan Bluetooth HP.",
+                            "Pasangkan rover Stonex di Pengaturan Bluetooth HP.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.error
                         )
                     } else {
-                        pairedDevices.take(6).forEach { (name, addr) ->
-                            val sel = btAddr == addr
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = if (sel) ForestPrimary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { btName = name; btAddr = addr }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            pairedBtDevices.take(6).forEach { (name, addr) ->
+                                val picked = selectedBtAddr == addr
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (picked) Color(0xFF059669).copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            selectedBtName = name
+                                            selectedBtAddr = addr
+                                        }
                                 ) {
-                                    Column {
-                                        Text(name, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(name, fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal, style = MaterialTheme.typography.bodySmall)
                                         Text(addr, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.labelSmall)
                                     }
-                                    if (sel) Text("DIPILIH", color = ForestPrimary, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
                         }
@@ -204,52 +229,88 @@ fun NtripRtkSetupDialog(
                         OutlinedTextField(
                             value = tcpHost,
                             onValueChange = { tcpHost = it },
-                            label = { Text("Host / IP Rover") },
+                            label = { Text("IP Rover") },
                             singleLine = true,
-                            modifier = Modifier.weight(1.4f)
+                            modifier = Modifier.weight(1.5f)
                         )
                         OutlinedTextField(
                             value = tcpPort,
-                            onValueChange = { tcpPort = it },
+                            onValueChange = { tcpPort = it.filter(Char::isDigit) },
                             label = { Text("Port") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(0.7f)
+                            modifier = Modifier.weight(0.9f)
                         )
                     }
                 }
 
-                HorizontalDivider()
-                Text("NTRIP Caster (Koreksi RTCM3 Opsional):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                // Pole Height & GGA Delay
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        value = ntripHost,
-                        onValueChange = { ntripHost = it },
-                        label = { Text("Host Caster") },
+                        value = poleHeight,
+                        onValueChange = { poleHeight = it },
+                        label = { Text("Tinggi Pole (m)") },
                         singleLine = true,
-                        modifier = Modifier.weight(1.4f)
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.weight(1f)
                     )
                     OutlinedTextField(
-                        value = ntripPort,
-                        onValueChange = { ntripPort = it },
-                        label = { Text("Port") },
+                        value = ggaDelay,
+                        onValueChange = { ggaDelay = it.filter(Char::isDigit) },
+                        label = { Text("Kirim GGA (dtk)") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(0.7f)
+                        modifier = Modifier.weight(1f)
                     )
                 }
+
+                // CORS NTRIP Server Settings (Auto-filled IDN: PTVI MIND ID)
+                Text("Server NTRIP (CORS)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 OutlinedTextField(
-                    value = mountpoint,
-                    onValueChange = { mountpoint = it },
-                    label = { Text("Mountpoint (mis. NEAR-RTCM3)") },
+                    value = profileName,
+                    onValueChange = { profileName = it },
+                    label = { Text("Nama Server") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
+                        value = host,
+                        onValueChange = { host = it },
+                        label = { Text("IP / Host") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.5f)
+                    )
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter(Char::isDigit) },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(0.8f)
+                    )
+                }
+
+                // NTRIP Version selector
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("Versi NTRIP:", style = MaterialTheme.typography.labelSmall)
+                    listOf("2.0", "1.0").forEach { v ->
+                        FilterChip(
+                            selected = ntripVersion == v,
+                            onClick = { ntripVersion = v },
+                            label = { Text("v$v") }
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
                         value = username,
                         onValueChange = { username = it },
-                        label = { Text("Username") },
+                        label = { Text("User") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
@@ -262,6 +323,65 @@ fun NtripRtkSetupDialog(
                         modifier = Modifier.weight(1f)
                     )
                 }
+
+                OutlinedTextField(
+                    value = mountpoint,
+                    onValueChange = { mountpoint = it },
+                    label = { Text("Mountpoint") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        loadingMounts = true
+                        mountMsg = null
+                        scope.launch {
+                            val res = onFetchMountpoints(
+                                host.trim(),
+                                port.toIntOrNull() ?: 2001,
+                                username.trim(),
+                                password,
+                                ntripVersion
+                            )
+                            loadingMounts = false
+                            res.onSuccess { list ->
+                                mountpoints = list
+                                mountMsg = if (list.isEmpty()) "Tidak ada mountpoint" else "${list.size} mountpoint tersedia"
+                            }.onFailure { err ->
+                                mountMsg = "Gagal: ${err.message ?: "cek koneksi"}"
+                            }
+                        }
+                    },
+                    enabled = !loadingMounts && host.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (loadingMounts) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ambil Daftar Mountpoint")
+                }
+
+                if (mountMsg != null) {
+                    Text(mountMsg!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (mountpoints.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        mountpoints.take(12).forEach { mp ->
+                            FilterChip(
+                                selected = mountpoint.equals(mp, ignoreCase = true),
+                                onClick = { mountpoint = mp },
+                                label = { Text(mp) }
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -269,425 +389,81 @@ fun NtripRtkSetupDialog(
                 Button(
                     onClick = onDisconnect,
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
-                ) { Text("Putuskan Rover") }
+                ) { Text("Putuskan") }
             } else {
                 Button(
                     onClick = {
                         onConnect(
                             NtripConfig(
-                                host = ntripHost.trim(),
-                                port = ntripPort.toIntOrNull() ?: 2101,
+                                profileName = profileName.trim().ifBlank { "IDN: PTVI (MIND ID)" },
+                                host = host.trim(),
+                                port = port.toIntOrNull() ?: 2001,
+                                ntripVersion = ntripVersion,
                                 mountpoint = mountpoint.trim(),
                                 username = username.trim(),
                                 password = password,
+                                ggaIntervalSec = ggaDelay.toIntOrNull()?.coerceIn(1, 30) ?: 5,
+                                poleHeightMeters = poleHeight.replace(',', '.').toDoubleOrNull()?.coerceIn(0.0, 10.0) ?: 2.0,
                                 roverTransport = transport,
                                 roverTcpHost = tcpHost.trim(),
                                 roverTcpPort = tcpPort.toIntOrNull() ?: 9000,
-                                bluetoothDeviceAddress = btAddr,
-                                bluetoothDeviceName = btName
+                                bluetoothDeviceAddress = selectedBtAddr,
+                                bluetoothDeviceName = selectedBtName
                             )
                         )
                     }
-                ) { Text("Hubungkan RTK") }
+                ) { Text("Hubungkan") }
             }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Tutup") }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Tutup") } }
     )
 }
 
-// MARK: - 2. Bluetooth Laser Rangefinder Offset Dialog
+// MARK: - 2. Tambah Radius Tidak Aman Dialog
 
 @Composable
-fun LaserRangefinderOffsetDialog(
-    originGeo: GeoPoint?,
-    utmZone: IndonesiaUtmZone,
-    compassAzimuth: Float?,
-    pairedDevices: List<Pair<String, String>>,
-    onReadBluetoothShot: (String, (LaserMeasurement) -> Unit) -> Unit,
-    onCreateOffsetPlacemark: (LaserOffsetResult, LaserMeasurement) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var slopeDistText by remember { mutableStateOf("25.0") }
-    var azimuthText by remember {
-        mutableStateOf(compassAzimuth?.let { String.format(Locale.US, "%.1f", it) } ?: "0.0")
-    }
-    var inclText by remember { mutableStateOf("-12.0") }
-    var instHText by remember { mutableStateOf("1.50") }
-    var btStatus by remember { mutableStateOf<String?>(null) }
-
-    val measurement = remember(slopeDistText, azimuthText, inclText, instHText) {
-        val sd = slopeDistText.replace(',', '.').toDoubleOrNull()
-        val az = azimuthText.replace(',', '.').toDoubleOrNull()
-        val inc = inclText.replace(',', '.').toDoubleOrNull() ?: 0.0
-        val ih = instHText.replace(',', '.').toDoubleOrNull() ?: 1.5
-        if (sd != null && sd > 0 && az != null) {
-            LaserMeasurement(sd, az, inc, ih)
-        } else null
-    }
-    val preview = remember(originGeo, utmZone, measurement) {
-        if (originGeo != null && measurement != null) {
-            LaserOffsetMath.computeOffset(originGeo, utmZone, measurement)
-        } else null
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Straighten, null, tint = Color(0xFF0284C7))
-                Spacer(Modifier.width(8.dp))
-                Column {
-                    Text("Laser Rangefinder Offset 3D", fontWeight = FontWeight.Bold)
-                    Text(
-                        "Tembak titik tebing/crest berbahaya tanpa mendekat",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (originGeo == null) {
-                    Text(
-                        "Aktifkan GPS terlebih dahulu atau arahkan crosshair pada peta agar koordinat titik berdiri (origin) tersedia.",
-                        color = Color(0xFFDC2626),
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-
-                if (pairedDevices.isNotEmpty()) {
-                    Text("Baca Langsung dari Laser Bluetooth (TruPulse/Leica):", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        pairedDevices.take(2).forEach { (name, addr) ->
-                            OutlinedButton(onClick = {
-                                btStatus = "Menunggu tembakan laser dari $name..."
-                                onReadBluetoothShot(addr) { shot ->
-                                    slopeDistText = String.format(Locale.US, "%.2f", shot.slopeDistanceM)
-                                    azimuthText = String.format(Locale.US, "%.1f", shot.azimuthDeg)
-                                    inclText = String.format(Locale.US, "%.1f", shot.inclinationDeg)
-                                    btStatus = "Data laser diterima dari $name!"
-                                }
-                            }) {
-                                Text("Tembak: ${name.take(12)}", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                    btStatus?.let {
-                        Text(it, style = MaterialTheme.typography.labelSmall, color = Color(0xFF0284C7))
-                    }
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = slopeDistText,
-                        onValueChange = { slopeDistText = it },
-                        label = { Text("Jarak Miring (m)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = azimuthText,
-                        onValueChange = { azimuthText = it },
-                        label = { Text("Azimuth (°)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = inclText,
-                        onValueChange = { inclText = it },
-                        label = { Text("Inklinasi / Slope (°)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = instHText,
-                        onValueChange = { instHText = it },
-                        label = { Text("Tinggi Alat (m)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                if (preview != null) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFF0F172A)
-                    ) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text("Hasil Koordinat Offset Target:", color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                            Text(
-                                text = preview.targetUtmText,
-                                color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "HD: %.2f m • ΔE %+.2f m • ΔN %+.2f m • ΔZ %+.2f m",
-                                    preview.horizontalDistanceM, preview.deltaEastingM, preview.deltaNorthingM, preview.deltaElevationM
-                                ),
-                                color = Color(0xFFCBD5E1),
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = preview != null && measurement != null,
-                onClick = {
-                    if (preview != null && measurement != null) {
-                        onCreateOffsetPlacemark(preview, measurement)
-                    }
-                }
-            ) { Text("Buat Titik Offset") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Batal") }
-        }
-    )
-}
-
-// MARK: - 3. Track Recording + Elevation Profile Graph Dialog
-
-@Composable
-fun TrackRecorderDialog(
-    session: TrackSession,
-    onStartOrResume: () -> Unit,
-    onPause: () -> Unit,
-    onStopAndReset: () -> Unit,
-    onToggleAutoPause: (Boolean) -> Unit,
-    onExportGpx: () -> Unit,
-    onExportKml: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    val elevs = remember(session.points) { session.points.mapNotNull { it.altitude } }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.DirectionsWalk, null, tint = ForestPrimary)
-                Spacer(Modifier.width(8.dp))
-                Column {
-                    Text("Rekam Jejak & Profil Elevasi", fontWeight = FontWeight.Bold)
-                    Text(
-                        if (session.isRecording && !session.isPaused) "Merekam GPS aktif (${session.points.size} titik)"
-                        else if (session.isPaused) "Dijeda (${session.points.size} titik)"
-                        else "Siap merekam jalur inspeksi lapangan",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // Summary metrics
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    val distStr = if (session.totalDistanceMeters >= 1000.0) {
-                        String.format(Locale.US, "%.2f km", session.totalDistanceMeters / 1000.0)
-                    } else {
-                        String.format(Locale.US, "%.0f m", session.totalDistanceMeters)
-                    }
-                    TrackStatPill("Jarak", distStr, Color(0xFF0284C7))
-                    TrackStatPill("Naik (+RL)", "+${session.elevationGainMeters.toInt()}m", Color(0xFF16A34A))
-                    TrackStatPill("Turun (-RL)", "-${session.elevationLossMeters.toInt()}m", Color(0xFFEA580C))
-                }
-
-                // Elevation Profile Chart
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF0F172A),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(10.dp)) {
-                        val minE = session.minElevation
-                        val maxE = session.maxElevation
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text("Profil Elevasi (RL)", color = Color(0xFF94A3B8), style = MaterialTheme.typography.labelSmall)
-                            if (minE != null && maxE != null) {
-                                Text(
-                                    String.format(Locale.US, "%.1f – %.1f m", minE, maxE),
-                                    color = Color(0xFF38BDF8),
-                                    fontFamily = FontFamily.Monospace,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        if (elevs.size >= 2) {
-                            Canvas(modifier = Modifier.fillMaxWidth().height(92.dp)) {
-                                val lo = elevs.min()
-                                val hi = elevs.max()
-                                val span = (hi - lo).coerceAtLeast(1.0)
-                                val path = Path()
-                                val fillPath = Path()
-                                elevs.forEachIndexed { idx, z ->
-                                    val x = size.width * idx.toFloat() / (elevs.size - 1).toFloat()
-                                    val y = size.height - ((z - lo) / span).toFloat() * (size.height - 10f) - 5f
-                                    if (idx == 0) {
-                                        path.moveTo(x, y)
-                                        fillPath.moveTo(x, size.height)
-                                        fillPath.lineTo(x, y)
-                                    } else {
-                                        path.lineTo(x, y)
-                                        fillPath.lineTo(x, y)
-                                    }
-                                }
-                                fillPath.lineTo(size.width, size.height)
-                                fillPath.close()
-                                drawPath(fillPath, color = Color(0x3338BDF8))
-                                drawPath(path, color = Color(0xFF38BDF8), style = Stroke(width = 3f))
-                            }
-                        } else {
-                            Box(
-                                modifier = Modifier.fillMaxWidth().height(72.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    "Grafik profil elevasi tampil otomatis setelah >= 2 titik terekam",
-                                    color = Color(0xFF64748B),
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Auto-pause switch
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Auto-Pause Saat Diam", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
-                        Text("Hemat baterai saat berhenti < 0.4 m/s", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Switch(checked = session.autoPauseEnabled, onCheckedChange = onToggleAutoPause)
-                }
-
-                // Controls
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (!session.isRecording || session.isPaused) {
-                        Button(onClick = onStartOrResume, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (session.isPaused) "Lanjut" else "Mulai Rekam")
-                        }
-                    } else {
-                        OutlinedButton(onClick = onPause, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Pause, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Jeda")
-                        }
-                    }
-                    if (session.points.isNotEmpty() || session.isRecording) {
-                        OutlinedButton(
-                            onClick = onStopAndReset,
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFDC2626))
-                        ) {
-                            Icon(Icons.Default.Stop, null, modifier = Modifier.size(18.dp))
-                            Text("Reset")
-                        }
-                    }
-                }
-
-                if (session.points.size >= 2) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onExportGpx, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Save, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Ekspor GPX")
-                        }
-                        OutlinedButton(onClick = onExportKml, modifier = Modifier.weight(1f)) {
-                            Icon(Icons.Default.Save, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Ekspor KML")
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Tutup") }
-        }
-    )
-}
-
-@Composable
-private fun TrackStatPill(label: String, value: String, color: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, fontWeight = FontWeight.ExtraBold, color = color, style = MaterialTheme.typography.titleSmall)
-    }
-}
-
-// MARK: - 4. Geofencing & Blasting / Hazard Zone Dialog
-
-@Composable
-fun GeofenceHazardDialog(
+fun UnsafeRadiusDialog(
     zones: List<HazardZone>,
+    layers: List<KmlLayerRecord>,
     activeAlert: GeofenceAlertState?,
-    kmlLayers: List<KmlLayerRecord>,
-    currentCenterGeo: GeoPoint?,
-    onAddCircleZone: (String, HazardZoneKind, GeoPoint, Double) -> Unit,
-    onAddLayerZone: (KmlLayerRecord, HazardZoneKind) -> Unit,
+    onAddCircularZone: (name: String, kind: HazardZoneKind, radiusM: Double) -> Unit,
+    onAddLayerZone: (layer: KmlLayerRecord, kind: HazardZoneKind) -> Unit,
     onToggleZone: (String) -> Unit,
     onDeleteZone: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var zoneName by remember { mutableStateOf("Zona Blasting Pit") }
+    // Empty initial value so transparent placeholder ("Lereng Retak / Zona Blasting") vanishes immediately on input!
+    var name by remember { mutableStateOf("") }
     var radiusM by remember { mutableDoubleStateOf(300.0) }
-    var kind by remember { mutableStateOf(HazardZoneKind.BLASTING) }
+    var kind by remember { mutableStateOf(HazardZoneKind.CRACKED_SLOPE) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Default.Warning, null, tint = Color(0xFFDC2626))
-                Spacer(Modifier.width(8.dp))
-                Column {
-                    Text("Geofencing & Zona Bahaya", fontWeight = FontWeight.Bold)
-                    Text("Alarm otomatis + getar Wear OS saat masuk radius", style = MaterialTheme.typography.labelSmall)
-                }
+                Text("Tambah Radius Tidak Aman", fontWeight = FontWeight.Bold)
             }
         },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = 470.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                activeAlert?.let { alert ->
-                    Surface(shape = RoundedCornerShape(10.dp), color = Color(0xFF7F1D1D)) {
+                if (activeAlert != null) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFDC2626),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Text(
-                            text = if (alert.isInside) "⚠️ ANDA BERADA DI DALAM ${alert.zoneName.uppercase()}!"
-                            else "⚠️ Mendekati ${alert.zoneName} (${alert.distanceToEdgeMeters.toInt()}m dari batas)",
+                            text = if (activeAlert.isInside)
+                                "ANDA BERADA DI ZONA TIDAK AMAN: ${activeAlert.zoneName}"
+                            else
+                                "Mendekati ${activeAlert.zoneName} (${activeAlert.distanceToEdgeMeters.toInt()} m)",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             style = MaterialTheme.typography.bodySmall,
@@ -696,166 +472,111 @@ fun GeofenceHazardDialog(
                     }
                 }
 
-                // Quick add circular blasting zone at current crosshair/GPS
-                Text("Tambah Radius Cepat (di posisi peta/GPS):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 OutlinedTextField(
-                    value = zoneName,
-                    onValueChange = { zoneName = it },
+                    value = name,
+                    onValueChange = { name = it },
                     label = { Text("Nama Zona") },
+                    placeholder = {
+                        Text(
+                            "Lereng Retak / Zona Blasting",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.52f)
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    HazardZoneKind.entries.forEach { k ->
+                        FilterChip(
+                            selected = kind == k,
+                            onClick = { kind = k },
+                            label = { Text(k.label) }
+                        )
+                    }
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(100.0, 300.0, 500.0).forEach { r ->
                         FilterChip(
                             selected = radiusM == r,
                             onClick = { radiusM = r },
-                            label = { Text("${r.toInt()}m") }
+                            label = { Text("${r.toInt()} m") }
                         )
                     }
                 }
+
                 Button(
-                    enabled = currentCenterGeo != null,
                     onClick = {
-                        currentCenterGeo?.let { onAddCircleZone(zoneName.ifBlank { "Zona Blasting" }, kind, it, radiusM) }
+                        val finalName = name.trim().ifBlank { kind.label }
+                        onAddCircularZone(finalName, kind, radiusM)
+                        name = ""
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Tambah Radius ${radiusM.toInt()}m di Lokasi Ini")
+                    Text("Tambah Radius ${radiusM.toInt()} m")
                 }
 
-                if (kmlLayers.isNotEmpty()) {
-                    HorizontalDivider()
-                    Text("Jadikan Layer KML/DXF sebagai Zona Bahaya:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                    kmlLayers.take(4).forEach { layer ->
-                        val already = zones.any { it.sourceLayerId == layer.id }
+                if (layers.isNotEmpty()) {
+                    Text("Dari Layer Poligon", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    layers.take(5).forEach { layer ->
+                        val exists = zones.any { it.sourceLayerId == layer.id }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(layer.name, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                            Text(
+                                layer.name,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                             TextButton(
-                                enabled = !already,
-                                onClick = { onAddLayerZone(layer, HazardZoneKind.IUP_BOUNDARY) }
-                            ) { Text(if (already) "Aktif" else "+ Tandai") }
+                                onClick = { onAddLayerZone(layer, kind) },
+                                enabled = !exists
+                            ) {
+                                Text(if (exists) "Aktif" else "+ Tandai")
+                            }
                         }
                     }
                 }
 
                 if (zones.isNotEmpty()) {
-                    HorizontalDivider()
-                    Text("Zona Terdaftar (${zones.size}):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    Text("Zona Aktif (${zones.size})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                     zones.forEach { z ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(z.name, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall)
-                                Text(
-                                    if (z.center != null) "${z.kind.label} • Radius ${z.radiusMeters.toInt()}m"
-                                    else "${z.kind.label} • Poligon Layer",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(checked = z.isEnabled, onCheckedChange = { onToggleZone(z.id) })
-                            IconButton(onClick = { onDeleteZone(z.id) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Hapus Zona", tint = Color(0xFFDC2626))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(z.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        if (z.center != null) "${z.kind.label} • ${z.radiusMeters.toInt()} m" else z.kind.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(checked = z.isEnabled, onCheckedChange = { onToggleZone(z.id) })
+                                IconButton(onClick = { onDeleteZone(z.id) }) {
+                                    Icon(Icons.Default.Delete, "Hapus", tint = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
                     }
                 }
             }
         },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Selesai") }
-        }
-    )
-}
-
-// MARK: - 5. Offline Basemap Tile Caching Dialog
-
-@Composable
-fun OfflineTileCacheDialog(
-    currentStyle: OsmBasemapStyle,
-    progress: OfflineCacheProgress?,
-    cacheSizeMb: Double,
-    onStartDownload: (OsmBasemapStyle, Int, Int) -> Unit,
-    onClearCache: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    var selectedStyle by remember { mutableStateOf(currentStyle) }
-    var maxZoom by remember { mutableIntStateOf(16) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.CloudDownload, null, tint = Color(0xFF0284C7))
-                Spacer(Modifier.width(8.dp))
-                Column {
-                    Text("Simpan Peta Offline (Tile Cache)", fontWeight = FontWeight.Bold)
-                    Text("Unduh area sekitar agar tetap tajam tanpa sinyal di pit", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Gaya Peta Basemap:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OsmBasemapStyle.entries.forEach { st ->
-                        FilterChip(
-                            selected = selectedStyle == st,
-                            onClick = { selectedStyle = st },
-                            label = { Text(st.label) }
-                        )
-                    }
-                }
-                Text("Detail Maksimum (Zoom):", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(15 to "Sedang (z15)", 16 to "Tajam (z16)", 17 to "Ultra (z17)").forEach { (z, lbl) ->
-                        FilterChip(
-                            selected = maxZoom == z,
-                            onClick = { maxZoom = z },
-                            label = { Text(lbl, style = MaterialTheme.typography.labelSmall) }
-                        )
-                    }
-                }
-                if (progress != null && progress.isRunning) {
-                    val frac = if (progress.total > 0) progress.done.toFloat() / progress.total.toFloat() else 0f
-                    LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-                    Text(
-                        "Mengunduh tile offline: ${progress.done} / ${progress.total} (${(frac * 100).toInt()}%)",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                Text(
-                    String.format(Locale.US, "Ukuran cache offline saat ini: %.1f MB", cacheSizeMb),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = progress?.isRunning != true,
-                onClick = { onStartDownload(selectedStyle, 12, maxZoom) }
-            ) { Text("Unduh Area Ini") }
-        },
-        dismissButton = {
-            Row {
-                if (cacheSizeMb > 0.1) {
-                    TextButton(onClick = onClearCache) { Text("Hapus Cache", color = Color(0xFFDC2626)) }
-                }
-                TextButton(onClick = onDismiss) { Text("Tutup") }
-            }
-        }
+        confirmButton = { Button(onClick = onDismiss) { Text("Selesai") } }
     )
 }

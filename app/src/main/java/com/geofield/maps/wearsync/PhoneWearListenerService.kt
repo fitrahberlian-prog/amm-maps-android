@@ -59,14 +59,6 @@ class PhoneWearListenerService : WearableListenerService() {
                 val sourceNodeId = messageEvent.sourceNodeId
                 serviceScope.launch { handleMapTileRequest(sourceNodeId, jsonStr) }
             }
-            WearSyncPaths.MSG_REMOTE_CAMERA -> {
-                runCatching {
-                    val obj = JSONObject(jsonStr)
-                    val title = obj.optString("title", "Quick Tag Watch")
-                    val grade = obj.optString("grade", "")
-                    WearSyncEventBus.emit(PhoneWearEvent.RemoteCameraRequested(title, grade))
-                }
-            }
         }
     }
 

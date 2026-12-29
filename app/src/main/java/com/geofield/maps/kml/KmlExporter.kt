@@ -33,7 +33,7 @@ object KmlExporter {
         sb.appendLine("""<kml xmlns="http://www.opengis.net/kml/2.2" xmlns:gx="http://www.google.com/kml/ext/2.2">""")
         sb.appendLine("  <Document>")
         sb.appendLine("    <name>${escapeXml(documentName)}</name>")
-        sb.appendLine("    <description>Diekspor dari AMM Maps v3.0 (Developer: Fitra Berlian - PT Antareja Mahada Makmur)</description>")
+        sb.appendLine("    <description>Diekspor dari AMM Maps v5.1 (PT Antareja Mahada Makmur • Fitra Berlian)</description>")
         sb.appendLine("""    <Schema id="schema0" name="schema0">""")
         sb.appendLine("""      <SimpleField name="Description" type="string"/>""")
         sb.appendLine("""      <SimpleField name="Grade" type="string"><displayName>Grade</displayName></SimpleField>""")

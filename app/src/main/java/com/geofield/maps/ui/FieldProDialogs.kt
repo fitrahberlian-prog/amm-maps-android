@@ -434,8 +434,22 @@ fun UnsafeRadiusDialog(
 ) {
     // Empty initial value so transparent placeholder ("Lereng Retak / Zona Blasting") vanishes immediately on input!
     var name by remember { mutableStateOf("") }
-    var radiusM by remember { mutableDoubleStateOf(300.0) }
+    var radiusInput by remember { mutableStateOf("300") }
+    var unitIsCm by remember { mutableStateOf(false) } // false = meter (m), true = centimeter (cm)
     var kind by remember { mutableStateOf(HazardZoneKind.CRACKED_SLOPE) }
+
+    val parsedValue = radiusInput.replace(',', '.').toDoubleOrNull()?.coerceAtLeast(0.01) ?: 0.0
+    val radiusMeters = if (unitIsCm) parsedValue / 100.0 else parsedValue
+
+    fun formatRadiusLabel(meters: Double): String {
+        return if (meters < 1.0) {
+            String.format(Locale.US, "%.0f cm", meters * 100.0)
+        } else if (meters % 1.0 == 0.0) {
+            "${meters.toInt()} m"
+        } else {
+            String.format(Locale.US, "%.2f m", meters)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -449,7 +463,7 @@ fun UnsafeRadiusDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 470.dp)
+                    .heightIn(max = 490.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -463,7 +477,7 @@ fun UnsafeRadiusDialog(
                             text = if (activeAlert.isInside)
                                 "ANDA BERADA DI ZONA TIDAK AMAN: ${activeAlert.zoneName}"
                             else
-                                "Mendekati ${activeAlert.zoneName} (${activeAlert.distanceToEdgeMeters.toInt()} m)",
+                                "Mendekati ${activeAlert.zoneName} (${formatRadiusLabel(activeAlert.distanceToEdgeMeters)})",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             style = MaterialTheme.typography.bodySmall,
@@ -499,26 +513,92 @@ fun UnsafeRadiusDialog(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(100.0, 300.0, 500.0).forEach { r ->
+                // Manual numeric radius input + unit toggle (m / cm)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = radiusInput,
+                        onValueChange = { raw ->
+                            radiusInput = raw.filter { it.isDigit() || it == '.' || it == ',' }
+                        },
+                        label = { Text("Radius (${if (unitIsCm) "cm" else "m"})") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         FilterChip(
-                            selected = radiusM == r,
-                            onClick = { radiusM = r },
-                            label = { Text("${r.toInt()} m") }
+                            selected = !unitIsCm,
+                            onClick = {
+                                if (unitIsCm) {
+                                    unitIsCm = false
+                                    if (parsedValue > 0) {
+                                        val m = parsedValue / 100.0
+                                        radiusInput = if (m % 1.0 == 0.0) m.toInt().toString() else String.format(Locale.US, "%.2f", m)
+                                    }
+                                }
+                            },
+                            label = { Text("m") }
+                        )
+                        FilterChip(
+                            selected = unitIsCm,
+                            onClick = {
+                                if (!unitIsCm) {
+                                    unitIsCm = true
+                                    if (parsedValue > 0) {
+                                        val cm = parsedValue * 100.0
+                                        radiusInput = cm.toInt().toString()
+                                    }
+                                }
+                            },
+                            label = { Text("cm") }
+                        )
+                    }
+                }
+
+                // Quick preset chips
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        "50 cm" to (50.0 to true),
+                        "10 m" to (10.0 to false),
+                        "100 m" to (100.0 to false),
+                        "300 m" to (300.0 to false),
+                        "500 m" to (500.0 to false)
+                    ).forEach { (label, pair) ->
+                        val (valNum, isCm) = pair
+                        val presetM = if (isCm) valNum / 100.0 else valNum
+                        FilterChip(
+                            selected = kotlin.math.abs(radiusMeters - presetM) < 0.005,
+                            onClick = {
+                                unitIsCm = isCm
+                                radiusInput = valNum.toInt().toString()
+                            },
+                            label = { Text(label) }
                         )
                     }
                 }
 
                 Button(
                     onClick = {
+                        if (radiusMeters <= 0.0) return@Button
                         val finalName = name.trim().ifBlank { kind.label }
-                        onAddCircularZone(finalName, kind, radiusM)
+                        onAddCircularZone(finalName, kind, radiusMeters)
                         name = ""
                     },
+                    enabled = radiusMeters > 0.0,
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Tambah Radius ${radiusM.toInt()} m")
+                    Text(
+                        if (radiusMeters > 0.0) "Tambah Radius ${formatRadiusLabel(radiusMeters)}"
+                        else "Masukkan nilai radius"
+                    )
                 }
 
                 if (layers.isNotEmpty()) {
@@ -562,7 +642,7 @@ fun UnsafeRadiusDialog(
                                 Column(Modifier.weight(1f)) {
                                     Text(z.name, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        if (z.center != null) "${z.kind.label} • ${z.radiusMeters.toInt()} m" else z.kind.label,
+                                        if (z.center != null) "${z.kind.label} • ${formatRadiusLabel(z.radiusMeters)}" else z.kind.label,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )

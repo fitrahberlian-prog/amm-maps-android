@@ -39,7 +39,7 @@ data class PhotoWatermarkInfo(
  */
 object PhotoWatermarkEngine {
 
-    fun applySurveyWatermark(photoFile: File, info: PhotoWatermarkInfo): Boolean {
+    fun applySurveyWatermark(photoFile: File, info: PhotoWatermarkInfo, logoBitmap: Bitmap? = null): Boolean {
         return try {
             if (!photoFile.exists() || photoFile.length() == 0L) return false
 
@@ -77,29 +77,51 @@ object PhotoWatermarkEngine {
             val unit = (minOf(w, h) / 42f).coerceIn(14f, 46f)
             val pad = unit * 0.7f
 
-            // Top-right AMM corporate badge
+            // Top-right PT AMM corporate badge with PT AMM Logo
             val badgeText = "PT ANTAREJA MAHADA MAKMUR • AMM MAPS"
             val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
                 textSize = unit * 0.85f
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             }
-            val badgeW = badgePaint.measureText(badgeText) + pad * 2.2f
-            val badgeH = unit * 1.9f
+            val logoSize = if (logoBitmap != null) unit * 1.95f else 0f
+            val logoGap = if (logoBitmap != null) unit * 0.55f else 0f
+            val badgeW = logoSize + logoGap + badgePaint.measureText(badgeText) + pad * 2.0f
+            val badgeH = maxOf(unit * 2.15f, logoSize + unit * 0.5f)
             val badgeRect = RectF(w - badgeW - pad, pad, w - pad, pad + badgeH)
             val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(215, 10, 54, 34) // AMM Forest Dark
+                color = Color.argb(220, 10, 54, 34) // AMM Forest Dark
             }
             val badgeBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
                 strokeWidth = (unit * 0.08f).coerceAtLeast(1.5f)
-                color = Color.argb(230, 52, 211, 153)
+                color = Color.argb(235, 52, 211, 153)
             }
-            canvas.drawRoundRect(badgeRect, unit * 0.45f, unit * 0.45f, badgeBg)
-            canvas.drawRoundRect(badgeRect, unit * 0.45f, unit * 0.45f, badgeBorder)
+            canvas.drawRoundRect(badgeRect, unit * 0.5f, unit * 0.5f, badgeBg)
+            canvas.drawRoundRect(badgeRect, unit * 0.5f, unit * 0.5f, badgeBorder)
+
+            var textStartX = badgeRect.left + pad
+            if (logoBitmap != null && !logoBitmap.isRecycled) {
+                val logoLeft = badgeRect.left + pad * 0.75f
+                val logoTop = badgeRect.centerY() - logoSize / 2f
+                val logoRect = RectF(logoLeft, logoTop, logoLeft + logoSize, logoTop + logoSize)
+                val whiteBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+                canvas.drawRoundRect(logoRect, unit * 0.35f, unit * 0.35f, whiteBg)
+                val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                val inset = unit * 0.10f
+                val drawDst = RectF(
+                    logoRect.left + inset,
+                    logoRect.top + inset,
+                    logoRect.right - inset,
+                    logoRect.bottom - inset
+                )
+                canvas.drawBitmap(logoBitmap, null, drawDst, imgPaint)
+                textStartX = logoRect.right + logoGap
+            }
+
             canvas.drawText(
                 badgeText,
-                badgeRect.left + pad * 1.1f,
+                textStartX,
                 badgeRect.centerY() + badgePaint.textSize * 0.35f,
                 badgePaint
             )

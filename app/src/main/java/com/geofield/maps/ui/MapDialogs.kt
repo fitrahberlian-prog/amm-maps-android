@@ -1538,6 +1538,8 @@ fun LayersAndPointsSheet(
     placemarks: List<UserPlacemark>,
     showUserPlacemarks: Boolean,
     onToggleUserPlacemarks: (Boolean) -> Unit,
+    showMapLabels: Boolean = true,
+    onToggleMapLabels: () -> Unit = {},
     onToggleLayer: (String, Boolean) -> Unit,
     onDeleteLayer: (KmlLayerRecord) -> Unit,
     onImportKmlClick: () -> Unit,
@@ -1556,6 +1558,18 @@ fun LayersAndPointsSheet(
                 .heightIn(min = 340.dp, max = 580.dp)
                 .padding(bottom = 16.dp)
         ) {
+            // Global Map Labels toggle (moved from 3-dot menu for cleaner toolbar)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Tampilkan Label Peta", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                Switch(checked = showMapLabels, onCheckedChange = { onToggleMapLabels() })
+            }
+
             TabRow(selectedTabIndex = selectedTab) {
                 Tab(
                     selected = selectedTab == 0,

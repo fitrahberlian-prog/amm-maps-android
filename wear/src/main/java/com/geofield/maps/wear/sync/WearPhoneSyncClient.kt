@@ -221,13 +221,18 @@ class WearPhoneSyncClient(context: Context) :
                 }
                 WearProtocolPaths.MSG_GEOFENCE_ALERT -> {
                     val obj = JSONObject(String(messageEvent.data, Charsets.UTF_8))
-                    _geofenceAlert.value = WearGeofenceAlert(
-                        zoneName = obj.optString("zoneName", "Zona Bahaya"),
-                        kind = obj.optString("kind", "Blasting"),
-                        isInside = obj.optBoolean("isInside", true),
-                        distanceMeters = obj.optDouble("distanceMeters", 0.0),
-                        timestampMs = obj.optLong("timestamp", System.currentTimeMillis())
-                    )
+                    val inside = obj.optBoolean("isInside", true)
+                    if (!inside) {
+                        _geofenceAlert.value = null
+                    } else {
+                        _geofenceAlert.value = WearGeofenceAlert(
+                            zoneName = obj.optString("zoneName", "Zona Bahaya"),
+                            kind = obj.optString("kind", "Blasting"),
+                            isInside = true,
+                            distanceMeters = obj.optDouble("distanceMeters", 0.0),
+                            timestampMs = obj.optLong("timestamp", System.currentTimeMillis())
+                        )
+                    }
                 }
             }
         } catch (_: Throwable) {

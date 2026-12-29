@@ -81,7 +81,7 @@ class StakeoutVoiceCoach(context: Context) {
     }
 
     fun speakUnsafeRadiusAlert() {
-        longAlertVibrate()
+        triggerPanicVibrationBurst()
         if (!isReady) return
         runCatching {
             tts?.speak(
@@ -90,6 +90,21 @@ class StakeoutVoiceCoach(context: Context) {
                 null,
                 "amm_unsafe_radius"
             )
+        }
+    }
+
+    /** Rapid-fire urgent panic vibration burst for Unsafe Radius warnings. */
+    fun triggerPanicVibrationBurst() {
+        runCatching {
+            val vib = getVibrator() ?: return
+            val timings = longArrayOf(0L, 260L, 65L, 260L, 65L, 380L)
+            val amps = intArrayOf(0, 255, 0, 255, 0, 255)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createWaveform(timings, amps, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                vib.vibrate(timings, -1)
+            }
         }
     }
 
@@ -107,6 +122,11 @@ class StakeoutVoiceCoach(context: Context) {
 
     fun stopSpeaking() {
         runCatching { tts?.stop() }
+        runCatching { getVibrator()?.cancel() }
+    }
+
+    fun stopAllAlerts() {
+        stopSpeaking()
     }
 
     fun updateGuidance(

@@ -184,10 +184,12 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private val compassTracker = com.geofield.maps.location.CompassTracker(application)
     private val wearSyncManager = PhoneWearSyncManager(application)
     private val stakeoutVoiceCoach = StakeoutVoiceCoach(application)
+    private val liveIslandManager = com.geofield.maps.field.LiveIslandNotificationManager(application)
     private val ntripClient = com.geofield.maps.location.NtripGnssClient(application) { fix ->
         locationTracker.injectExternalNmeaFix(fix)
     }
     private val prefs = application.getSharedPreferences("amm_maps_prefs", Context.MODE_PRIVATE)
+    private var lastStakeoutIslandPushMs = 0L
 
     private var tileSession: PdfTileSession? = null
     private var tileRenderJob: Job? = null
@@ -286,13 +288,25 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // 2) Repeating Unsafe Radius alert loop (long vibration + TTS "Anda berada di zona tidak aman")
+        // 2A) SPAM PANIC VIBRATION loop (rapid-fire bursts every 1.15s while inside unsafe radius & unmuted)
         viewModelScope.launch {
             while (true) {
-                delay(5200L)
+                delay(1150L)
                 val st = _uiState.value
                 val alert = st.geofenceAlert
-                if (alert != null && alert.isInside && !st.unsafeRadiusMuted) {
+                if (st.hazardZones.any { it.isEnabled } && alert != null && alert.isInside && !st.unsafeRadiusMuted) {
+                    stakeoutVoiceCoach.triggerPanicVibrationBurst()
+                }
+            }
+        }
+
+        // 2B) Repeating Unsafe Radius TTS + Wear OS alert loop
+        viewModelScope.launch {
+            while (true) {
+                delay(4200L)
+                val st = _uiState.value
+                val alert = st.geofenceAlert
+                if (st.hazardZones.any { it.isEnabled } && alert != null && alert.isInside && !st.unsafeRadiusMuted) {
                     stakeoutVoiceCoach.speakUnsafeRadiusAlert()
                     wearSyncManager.sendGeofenceAlertToWatch(
                         zoneName = alert.zoneName,
@@ -304,7 +318,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // 3) Live GPS Stakeout guidance + Unsafe Radius evaluation
+        // 3) Live GPS Stakeout guidance + Hyper Island + Instant Unsafe Radius evaluation
         viewModelScope.launch {
             gpsState.collect { gps ->
                 val state = _uiState.value
@@ -315,43 +329,103 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                         gps = gps,
                         headingDeg = compassState.value.azimuthDeg
                     )
+                    val now = System.currentTimeMillis()
+                    if (now - lastStakeoutIslandPushMs >= 1500L) {
+                        lastStakeoutIslandPushMs = now
+                        val userGeo = GeoPoint(gps.latitude!!, gps.longitude!!, gps.altitude)
+                        val dist = com.geofield.maps.geopdf.GeoMath.distanceMeters(userGeo, state.stakeoutTarget.geoPoint)
+                        val brg = com.geofield.maps.geopdf.GeoMath.bearingDegrees(userGeo, state.stakeoutTarget.geoPoint)
+                        val distStr = if (dist < 1.0) String.format(java.util.Locale.US, "%.0f cm", dist * 100.0)
+                        else com.geofield.maps.geopdf.GeoMath.formatDistance(dist)
+                        liveIslandManager.updateStakeoutIsland(
+                            targetLabel = state.stakeoutTarget.label,
+                            distanceLabel = distStr,
+                            directionSummary = String.format(java.util.Locale.US, "Az %.0f° (%s)", brg, com.geofield.maps.geopdf.GeoMath.cardinalDirection(brg)),
+                            arrived = dist <= 1.5
+                        )
+                    }
+                } else {
+                    liveIslandManager.clearStakeoutIsland()
                 }
 
-                if (gps.hasFix && state.hazardZones.isNotEmpty()) {
-                    val alert = com.geofield.maps.field.GeofenceHazardEngine.evaluate(
-                        userGeo = GeoPoint(gps.latitude!!, gps.longitude!!, gps.altitude),
-                        zones = state.hazardZones,
-                        layers = state.kmlLayers
+                reEvaluateHazardZonesNow(gps)
+            }
+        }
+    }
+
+    /** Immediately evaluates active unsafe radius zones with zero delay and clears all alerts/vibrations/notifications when removed or exited. */
+    private fun reEvaluateHazardZonesNow(gps: GpsLocationState = gpsState.value) {
+        val state = _uiState.value
+        val activeZones = state.hazardZones.filter { it.isEnabled }
+        if (gps.hasFix && activeZones.isNotEmpty()) {
+            val alert = com.geofield.maps.field.GeofenceHazardEngine.evaluate(
+                userGeo = GeoPoint(gps.latitude!!, gps.longitude!!, gps.altitude),
+                zones = activeZones,
+                layers = state.kmlLayers
+            )
+            val prev = state.geofenceAlert
+            if (alert != prev) {
+                val leavingUnsafe = prev?.isInside == true && alert?.isInside != true
+                _uiState.update {
+                    it.copy(
+                        geofenceAlert = alert,
+                        unsafeRadiusMuted = if (leavingUnsafe) false else it.unsafeRadiusMuted
                     )
-                    val prev = state.geofenceAlert
-                    if (alert != prev) {
-                        val leavingUnsafe = prev?.isInside == true && alert?.isInside != true
-                        _uiState.update {
-                            it.copy(
-                                geofenceAlert = alert,
-                                unsafeRadiusMuted = if (leavingUnsafe) false else it.unsafeRadiusMuted
+                }
+                if (leavingUnsafe || alert == null) {
+                    stakeoutVoiceCoach.stopAllAlerts()
+                    liveIslandManager.clearUnsafeRadiusIsland()
+                    viewModelScope.launch {
+                        wearSyncManager.sendGeofenceAlertToWatch(
+                            zoneName = prev?.zoneName ?: "",
+                            kindLabel = prev?.kind?.label ?: "",
+                            isInside = false,
+                            distanceMeters = 999.0
+                        )
+                    }
+                }
+            }
+            if (alert != null) {
+                liveIslandManager.showUnsafeRadiusIsland(
+                    zoneName = alert.zoneName,
+                    isInside = alert.isInside,
+                    distanceMeters = alert.distanceToEdgeMeters
+                )
+                if (alert.isInside) {
+                    if (prev?.isInside != true && !_uiState.value.unsafeRadiusMuted) {
+                        stakeoutVoiceCoach.speakUnsafeRadiusAlert()
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastGeofenceWatchPushMs > 4000L || prev?.isInside != true) {
+                        lastGeofenceWatchPushMs = now
+                        viewModelScope.launch {
+                            wearSyncManager.sendGeofenceAlertToWatch(
+                                zoneName = alert.zoneName,
+                                kindLabel = alert.kind.label,
+                                isInside = true,
+                                distanceMeters = 0.0
                             )
                         }
                     }
-                    if (alert != null && alert.isInside) {
-                        if (prev?.isInside != true && !_uiState.value.unsafeRadiusMuted) {
-                            stakeoutVoiceCoach.speakUnsafeRadiusAlert()
-                        }
-                        val now = System.currentTimeMillis()
-                        if (now - lastGeofenceWatchPushMs > 6000L) {
-                            lastGeofenceWatchPushMs = now
-                            launch {
-                                wearSyncManager.sendGeofenceAlertToWatch(
-                                    zoneName = alert.zoneName,
-                                    kindLabel = alert.kind.label,
-                                    isInside = true,
-                                    distanceMeters = 0.0
-                                )
-                            }
-                        }
-                    }
-                } else if (state.geofenceAlert != null) {
-                    _uiState.update { it.copy(geofenceAlert = null, unsafeRadiusMuted = false) }
+                }
+            } else {
+                liveIslandManager.clearUnsafeRadiusIsland()
+            }
+        } else {
+            val hadAlert = state.geofenceAlert != null
+            if (hadAlert || state.unsafeRadiusMuted) {
+                _uiState.update { it.copy(geofenceAlert = null, unsafeRadiusMuted = false) }
+            }
+            stakeoutVoiceCoach.stopAllAlerts()
+            liveIslandManager.clearUnsafeRadiusIsland()
+            if (hadAlert) {
+                viewModelScope.launch {
+                    wearSyncManager.sendGeofenceAlertToWatch(
+                        zoneName = "",
+                        kindLabel = "",
+                        isInside = false,
+                        distanceMeters = 999.0
+                    )
                 }
             }
         }
@@ -1232,6 +1306,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearStakeout() {
         _uiState.update { it.copy(stakeoutTarget = null) }
+        liveIslandManager.clearStakeoutIsland()
         syncActiveMapToWatch()
         emitToast("Stakeout selesai")
     }
@@ -1359,7 +1434,14 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             extraSummary = extraSummary,
             rtkBadge = gps.rtkFixQuality?.shortBadge
         )
-        com.geofield.maps.field.PhotoWatermarkEngine.applySurveyWatermark(file, info)
+        val logoBmp = runCatching {
+            android.graphics.BitmapFactory.decodeResource(
+                getApplication<Application>().resources,
+                com.geofield.maps.R.drawable.amm_maps_logo
+            )
+        }.getOrNull()
+        com.geofield.maps.field.PhotoWatermarkEngine.applySurveyWatermark(file, info, logoBmp)
+        logoBmp?.recycle()
     }
 
     fun toggleStakeoutVoice() {
@@ -1383,7 +1465,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleUnsafeRadiusMute() {
         val next = !_uiState.value.unsafeRadiusMuted
-        if (next) stakeoutVoiceCoach.stopSpeaking()
+        if (next) {
+            stakeoutVoiceCoach.stopAllAlerts()
+        }
         _uiState.update { it.copy(unsafeRadiusMuted = next) }
     }
 
@@ -1425,7 +1509,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // Radius Tidak Aman
+    // Radius Tidak Aman (instant evaluation & immediate clear on delete/disable)
     fun addCircularHazardZone(name: String, kind: com.geofield.maps.field.HazardZoneKind, center: GeoPoint, radiusMeters: Double) {
         val z = com.geofield.maps.field.HazardZone(
             name = name,
@@ -1434,7 +1518,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             radiusMeters = radiusMeters
         )
         _uiState.update { it.copy(hazardZones = it.hazardZones + z) }
-        emitToast("Radius tidak aman \"$name\" (${radiusMeters.toInt()} m) aktif")
+        reEvaluateHazardZonesNow()
+        val rLabel = if (radiusMeters < 1.0) "${(radiusMeters * 100.0).toInt()} cm" else "${radiusMeters.toInt()} m"
+        emitToast("Radius tidak aman \"$name\" ($rLabel) aktif")
     }
 
     fun addLayerHazardZone(layer: KmlLayerRecord, kind: com.geofield.maps.field.HazardZoneKind) {
@@ -1444,6 +1530,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             sourceLayerId = layer.id
         )
         _uiState.update { it.copy(hazardZones = it.hazardZones + z) }
+        reEvaluateHazardZonesNow()
         emitToast("Layer \"${layer.name}\" ditandai tidak aman")
     }
 
@@ -1451,12 +1538,14 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { state ->
             state.copy(hazardZones = state.hazardZones.map { if (it.id == zoneId) it.copy(isEnabled = !it.isEnabled) else it })
         }
+        reEvaluateHazardZonesNow()
     }
 
     fun deleteHazardZone(zoneId: String) {
         _uiState.update { state ->
             state.copy(hazardZones = state.hazardZones.filterNot { it.id == zoneId })
         }
+        reEvaluateHazardZonesNow()
     }
 
     // Stonex NTRIP / Bluetooth RTK Client
@@ -1493,6 +1582,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         compassTracker.stop()
         ntripClient.disconnect()
         stakeoutVoiceCoach.shutdown()
+        liveIslandManager.clearAll()
         tileRenderJob?.cancel()
         tileSession?.close()
         tileSession = null

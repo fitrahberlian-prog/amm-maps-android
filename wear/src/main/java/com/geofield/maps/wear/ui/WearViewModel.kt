@@ -190,10 +190,25 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             syncClient.geofenceAlert.collect { alert ->
-                _uiState.update { it.copy(geofenceAlert = alert) }
-                if (alert != null) {
+                val valid = alert?.takeIf { it.isInside }
+                _uiState.update { it.copy(geofenceAlert = valid) }
+                if (valid != null) {
                     vibrateGeofenceSos()
                     speakWatchUnsafeAlert()
+                } else {
+                    cancelWatchVibration()
+                    runCatching { watchTts?.stop() }
+                }
+            }
+        }
+
+        // SPAM PANIC VIBRATION on Wear OS every 1.1s while inside unsafe radius
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(1100L)
+                val alert = _uiState.value.geofenceAlert
+                if (alert != null && alert.isInside) {
+                    vibrateGeofenceSos()
                 }
             }
         }
@@ -625,6 +640,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissGeofenceAlert() {
+        cancelWatchVibration()
         runCatching { watchTts?.stop() }
         syncClient.dismissGeofenceAlert()
         _uiState.update { it.copy(geofenceAlert = null) }
@@ -695,14 +711,24 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun vibrateGeofenceSos() {
         runCatching {
-            val ctx = getApplication<Application>()
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-            vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 900, 250, 900), -1))
+            val vibrator = getWatchVibrator() ?: return
+            val timings = longArrayOf(0L, 260L, 65L, 260L, 65L, 380L)
+            val amps = intArrayOf(0, 255, 0, 255, 0, 255)
+            vibrator.vibrate(VibrationEffect.createWaveform(timings, amps, -1))
+        }
+    }
+
+    private fun cancelWatchVibration() {
+        runCatching { getWatchVibrator()?.cancel() }
+    }
+
+    private fun getWatchVibrator(): Vibrator? {
+        val ctx = getApplication<Application>()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
         }
     }
 

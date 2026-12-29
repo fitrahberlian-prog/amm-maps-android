@@ -182,6 +182,8 @@ fun MapViewerScreen(
         }
     }
 
+    var liveMetersPerPixel by remember(map.id) { mutableStateOf<Double?>(null) }
+
     Box(modifier = Modifier.fillMaxSize()) {
         if (isOsm) {
             InteractiveOsmMapCanvas(
@@ -204,6 +206,7 @@ fun MapViewerScreen(
                 onKmlFeatureTapped = { layerName, feat -> viewModel.selectKmlFeature(layerName, feat) },
                 onLongPressGeoPoint = { viewModel.openAddPlacemarkAtGeoPoint(it) },
                 onMeasureTapGeoPoint = { viewModel.addOsmMeasurePoint(it) },
+                onMetersPerPixelChanged = { liveMetersPerPixel = it },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
@@ -229,6 +232,7 @@ fun MapViewerScreen(
                 onKmlFeatureTapped = { layerName, feat -> viewModel.selectKmlFeature(layerName, feat) },
                 onLongPressPagePoint = { viewModel.openAddPlacemarkAtPagePoint(it) },
                 onMeasureTapPagePoint = { viewModel.addMeasurePoint(it) },
+                onMetersPerPixelChanged = { liveMetersPerPixel = it },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -324,13 +328,6 @@ fun MapViewerScreen(
                                 onClick = {
                                     showMenu = false
                                     showNtripDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(if (state.showMapLabels) "Sembunyikan Label" else "Tampilkan Label") },
-                                onClick = {
-                                    showMenu = false
-                                    viewModel.toggleShowMapLabels()
                                 }
                             )
                             DropdownMenuItem(
@@ -710,7 +707,13 @@ fun MapViewerScreen(
             when (state.toolMode) {
                 MapToolMode.NORMAL -> {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        // v5.1 Unsafe Radius Red Banner + Mute Toggle
+                        liveMetersPerPixel?.let { mpp ->
+                            if (mpp > 0.0 && mpp.isFinite()) {
+                                CartographicScaleBarChip(metersPerPixel = mpp)
+                            }
+                        }
+
+                        // v5.2 Unsafe Radius Red Banner + Mute Toggle
                         state.geofenceAlert?.let { alert ->
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -980,23 +983,39 @@ fun MapViewerScreen(
                                     Icon(Icons.Default.Close, "Tutup Ukur")
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = {
+                                        if (isOsm) viewModel.addOsmMeasurePoint(state.osmCrosshairGeo)
+                                        else viewModel.addMeasurePoint(state.crosshairPagePoint)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isDark) Color(0xFF15803D) else ForestPrimary,
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text("+ Titik")
+                                }
                                 OutlinedButton(
                                     onClick = { viewModel.undoMeasurePoint() },
                                     enabled = measureCount > 0
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.Undo, null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Urungkan")
+                                    Text("Undo")
                                 }
                                 OutlinedButton(
                                     onClick = { viewModel.clearMeasurePoints() },
                                     enabled = measureCount > 0
                                 ) {
-                                    Text("Bersihkan")
+                                    Text("Hapus")
                                 }
                                 Spacer(Modifier.weight(1f))
-                                Button(onClick = { viewModel.setToolMode(MapToolMode.NORMAL) }) {
+                                TextButton(onClick = { viewModel.setToolMode(MapToolMode.NORMAL) }) {
                                     Text("Selesai")
                                 }
                             }
@@ -1112,6 +1131,8 @@ fun MapViewerScreen(
             placemarks = state.placemarks,
             showUserPlacemarks = state.showUserPlacemarks,
             onToggleUserPlacemarks = { viewModel.toggleUserPlacemarksVisible(it) },
+            showMapLabels = state.showMapLabels,
+            onToggleMapLabels = { viewModel.toggleShowMapLabels() },
             onToggleLayer = { id, vis -> viewModel.toggleLayerVisibility(id, vis) },
             onDeleteLayer = { viewModel.deleteLayer(it) },
             onImportKmlClick = onImportKmlClick,
@@ -1422,3 +1443,79 @@ private fun BottomMapAction(
         )
     }
 }
+
+/**
+ * Displays real cartographic ratio scale (e.g. `1 : 1.000`, `1 : 5.000`) plus a crisp
+ * graphic scale bar (e.g. `50 m`, `200 m`, `1 km`) computed from physical screen DPI.
+ */
+@Composable
+private fun CartographicScaleBarChip(metersPerPixel: Double) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val pxPerMeterScreen = density.density * 160.0 / 0.0254 // physical px per 1 real meter on screen
+    val rawDenom = (metersPerPixel * pxPerMeterScreen).coerceAtLeast(10.0)
+    val niceScaleDenom = when {
+        rawDenom < 100 -> (kotlin.math.round(rawDenom / 10.0) * 10.0).toLong()
+        rawDenom < 1_000 -> (kotlin.math.round(rawDenom / 50.0) * 50.0).toLong()
+        rawDenom < 10_000 -> (kotlin.math.round(rawDenom / 250.0) * 250.0).toLong()
+        rawDenom < 100_000 -> (kotlin.math.round(rawDenom / 1_000.0) * 1_000.0).toLong()
+        else -> (kotlin.math.round(rawDenom / 10_000.0) * 10_000.0).toLong()
+    }.coerceAtLeast(10L)
+
+    val formattedDenom = java.text.NumberFormat.getIntegerInstance(Locale("id", "ID")).format(niceScaleDenom)
+
+    // Pick a clean round graphic bar distance targeting ~76 dp width
+    val targetPx = with(density) { 76.dp.toPx() }
+    val targetMeters = metersPerPixel * targetPx
+    val steps = doubleArrayOf(
+        0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
+        1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0, 50_000.0, 100_000.0, 200_000.0, 500_000.0
+    )
+    val chosenMeters = steps.minByOrNull { kotlin.math.abs(it - targetMeters) } ?: 100.0
+    val barWidthDp = with(density) { (chosenMeters / metersPerPixel).toFloat().coerceIn(36f, 128f).toDp() }
+    val barLabel = when {
+        chosenMeters < 1.0 -> "${(chosenMeters * 100).toInt()} cm"
+        chosenMeters >= 1000.0 -> "${(chosenMeters / 1000.0).toInt()} km"
+        else -> "${chosenMeters.toInt()} m"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xCC0F172A),
+        shadowElevation = 4.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "1 : $formattedDenom",
+                color = Color(0xFFA7F3D0),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = barLabel,
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+                androidx.compose.foundation.Canvas(
+                    modifier = Modifier
+                        .width(barWidthDp)
+                        .height(6.dp)
+                ) {
+                    val strokeW = 2.dp.toPx()
+                    drawLine(Color.White, androidx.compose.ui.geometry.Offset(0f, size.height), androidx.compose.ui.geometry.Offset(size.width, size.height), strokeW)
+                    drawLine(Color.White, androidx.compose.ui.geometry.Offset(0f, 0f), androidx.compose.ui.geometry.Offset(0f, size.height), strokeW)
+                    drawLine(Color.White, androidx.compose.ui.geometry.Offset(size.width, 0f), androidx.compose.ui.geometry.Offset(size.width, size.height), strokeW)
+                    drawLine(Color(0xFF34D399), androidx.compose.ui.geometry.Offset(size.width / 2f, size.height * 0.35f), androidx.compose.ui.geometry.Offset(size.width / 2f, size.height), strokeW * 0.8f)
+                }
+            }
+        }
+    }
+}
+

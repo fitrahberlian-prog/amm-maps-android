@@ -40,5 +40,15 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".tile.AmmMapsTileService"
+            android:exported="true"
+            android:label="AMM Maps Quick UTM"
+            android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
+            <intent-filter>
+                <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
+            </intent-filter>
+        </service>
+
     </application>
 </manifest>

@@ -538,6 +538,7 @@ fun LocationSourcePickerDialog(
     isReceivingExternalMock: Boolean,
     onSelectMode: (com.geofield.maps.location.LocationSourceMode) -> Unit,
     onOpenDeveloperSettings: () -> Unit,
+    onOpenNtripSetup: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -553,8 +554,13 @@ fun LocationSourcePickerDialog(
                     ),
                     Triple(
                         com.geofield.maps.location.LocationSourceMode.EXTERNAL_RTK_MOCK,
-                        "Alat Eksternal (RTK GNSS)",
-                        "Lokasi, koordinat & elevasi langsung dari RTK GNSS via Mock Location (tanpa barometer HP)"
+                        "Alat Eksternal (RTK Mock Location)",
+                        "Lokasi & elevasi dari aplikasi RTK pihak ke-3 via Mock Location"
+                    ),
+                    Triple(
+                        com.geofield.maps.location.LocationSourceMode.EXTERNAL_NTRIP_BT,
+                        "Klien NTRIP / Bluetooth RTK Bawaan",
+                        "Hubungkan langsung ke rover RTK (Bluetooth/TCP) + koreksi NTRIP RTCM3 tanpa aplikasi tambahan"
                     )
                 )
 
@@ -568,6 +574,9 @@ fun LocationSourcePickerDialog(
                             .clickable {
                                 onSelectMode(mode)
                                 onDismiss()
+                                if (mode == com.geofield.maps.location.LocationSourceMode.EXTERNAL_NTRIP_BT) {
+                                    onOpenNtripSetup()
+                                }
                             }
                     ) {
                         Row(
@@ -577,6 +586,9 @@ fun LocationSourcePickerDialog(
                             RadioButton(selected = selected, onClick = {
                                 onSelectMode(mode)
                                 onDismiss()
+                                if (mode == com.geofield.maps.location.LocationSourceMode.EXTERNAL_NTRIP_BT) {
+                                    onOpenNtripSetup()
+                                }
                             })
                             Spacer(Modifier.width(4.dp))
                             Column(modifier = Modifier.weight(1f)) {
@@ -584,6 +596,18 @@ fun LocationSourcePickerDialog(
                                 Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
+                    }
+                }
+
+                if (currentMode == com.geofield.maps.location.LocationSourceMode.EXTERNAL_NTRIP_BT) {
+                    Button(
+                        onClick = {
+                            onDismiss()
+                            onOpenNtripSetup()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Konfigurasi NTRIP & Rover Bluetooth/TCP")
                     }
                 }
 

@@ -54,6 +54,27 @@ class PhoneWearSyncManager(private val context: Context) {
         }
     }
 
+    suspend fun sendGeofenceAlertToWatch(
+        zoneName: String,
+        kindLabel: String,
+        isInside: Boolean,
+        distanceMeters: Double
+    ) = withContext(Dispatchers.IO) {
+        runCatching {
+            val nodes = Wearable.getNodeClient(context).connectedNodes.await()
+            val payload = JSONObject().apply {
+                put("zoneName", zoneName)
+                put("kind", kindLabel)
+                put("isInside", isInside)
+                put("distanceMeters", distanceMeters)
+                put("timestamp", System.currentTimeMillis())
+            }.toString().toByteArray(Charsets.UTF_8)
+            for (n in nodes) {
+                Wearable.getMessageClient(context).sendMessage(n.id, WearSyncPaths.MSG_GEOFENCE_ALERT, payload).await()
+            }
+        }
+    }
+
     /**
      * Pushes the active map, georeference anchor points, up to 80 placemarks,
      * and (for GeoPDF maps) a watch-sized JPEG Asset so the user can view the map on the watch.

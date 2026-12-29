@@ -411,6 +411,8 @@ fun PlacemarkEditorDialog(
     gpsState: GpsLocationState,
     selectedUtmZone: IndonesiaUtmZone,
     recentSymbolIds: List<String>,
+    autoWatermarkEnabled: Boolean = true,
+    onToggleAutoWatermark: (Boolean) -> Unit = {},
     onTakeCameraPhoto: () -> Unit,
     onPickGalleryPhoto: () -> Unit,
     onRemovePhoto: () -> Unit,
@@ -426,6 +428,20 @@ fun PlacemarkEditorDialog(
     var folderPath by remember(draft.existingId) { mutableStateOf(draft.folderPath) }
     var symbolId by remember(draft.existingId) { mutableStateOf(draft.symbolId) }
     var showSymbolPicker by remember { mutableStateOf(false) }
+
+    // v5.0 Departmental Field Form Template state
+    var template by remember(draft.existingId) {
+        mutableStateOf(com.geofield.maps.field.FieldFormTemplate.fromId(draft.attributes["_template"]))
+    }
+    var dipDeg by remember(draft.existingId) { mutableStateOf(draft.attributes["Dip"] ?: "") }
+    var dipDirDeg by remember(draft.existingId) { mutableStateOf(draft.attributes["Dip_Dir"] ?: "") }
+    var rockType by remember(draft.existingId) { mutableStateOf(draft.attributes["Litologi"] ?: "") }
+    var waterCond by remember(draft.existingId) { mutableStateOf(draft.attributes["Kondisi_Air"] ?: "") }
+    var riskLevel by remember(draft.existingId) { mutableStateOf(draft.attributes["Risiko"] ?: "Sedang") }
+    var hazardCat by remember(draft.existingId) { mutableStateOf(draft.attributes["Kategori_Bahaya"] ?: "") }
+    var picName by remember(draft.existingId) { mutableStateOf(draft.attributes["PIC"] ?: "") }
+    var surveyType by remember(draft.existingId) { mutableStateOf(draft.attributes["Tipe_Survey"] ?: "") }
+    var benchCode by remember(draft.existingId) { mutableStateOf(draft.attributes["Bench_RL"] ?: "") }
 
     // Coordinate input mode: Lat/Lon or WGS 1984 UTM Indonesia
     var useUtmInput by remember { mutableStateOf(false) }
@@ -499,17 +515,9 @@ fun PlacemarkEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Nama Titik") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                // --- Grade Ore Selector (SAP 1, SAP 2, SAP 3, Low grade) ---
+                // --- Template Form Departemen (Grade Control / Geoteknik / Safety HSE / Pit Survey) ---
                 Text(
-                    text = "Klasifikasi Grade Material",
+                    text = "Template Form Departemen",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -519,58 +527,147 @@ fun PlacemarkEditorDialog(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    PlacemarkPresets.oreGrades.forEach { grade ->
-                        val isSel = oreGrade.equals(grade, ignoreCase = true)
+                    com.geofield.maps.field.FieldFormTemplate.entries.forEach { tpl ->
+                        val isSel = template == tpl
                         FilterChip(
                             selected = isSel,
-                            onClick = { oreGrade = if (isSel) "" else grade },
-                            label = {
-                                Text(
-                                    text = grade,
-                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
+                            onClick = {
+                                template = tpl
+                                if (draft.existingId == null) symbolId = tpl.defaultSymbolId
+                            },
+                            label = { Text(tpl.shortLabel, style = MaterialTheme.typography.labelMedium) }
                         )
                     }
                 }
 
-                // --- Selectivity Selector (Selective / Non Selective) ---
-                Text(
-                    text = "Metode / Selektivitas",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    PlacemarkPresets.miningMethods.forEach { method ->
-                        val isSel = miningMethod.equals(method, ignoreCase = true)
-                        FilterChip(
-                            selected = isSel,
-                            onClick = { miningMethod = if (isSel) "" else method },
-                            label = {
-                                Text(
-                                    text = method,
-                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        )
-                    }
-                }
-
-                // --- Nilai Assay Input ---
                 OutlinedTextField(
-                    value = assayValue,
-                    onValueChange = { assayValue = it },
-                    label = { Text("Nilai Assay") },
-                    placeholder = { Text("Contoh: 1.85 (% Ni / kadar)") },
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Nama Titik") },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                when (template) {
+                    com.geofield.maps.field.FieldFormTemplate.GRADE_CONTROL -> {
+                        Text("Klasifikasi Grade Material", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            PlacemarkPresets.oreGrades.forEach { grade ->
+                                val isSel = oreGrade.equals(grade, ignoreCase = true)
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = { oreGrade = if (isSel) "" else grade },
+                                    label = { Text(grade, style = MaterialTheme.typography.labelMedium) }
+                                )
+                            }
+                        }
+                        Text("Metode / Selektivitas", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PlacemarkPresets.miningMethods.forEach { method ->
+                                val isSel = miningMethod.equals(method, ignoreCase = true)
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = { miningMethod = if (isSel) "" else method },
+                                    label = { Text(method, style = MaterialTheme.typography.labelMedium) }
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = assayValue,
+                            onValueChange = { assayValue = it },
+                            label = { Text("Nilai Assay") },
+                            placeholder = { Text("Contoh: 1.85 (% Ni / kadar)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    com.geofield.maps.field.FieldFormTemplate.GEOTEKNIK -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = dipDeg,
+                                onValueChange = { dipDeg = it },
+                                label = { Text("Dip (°)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = dipDirDeg,
+                                onValueChange = { dipDirDeg = it },
+                                label = { Text("Dip Direction (°)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        Text("Litologi / Material", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.geofield.maps.field.FieldTemplateCatalog.rockTypes.forEach { r ->
+                                FilterChip(selected = rockType == r, onClick = { rockType = r }, label = { Text(r, style = MaterialTheme.typography.labelSmall) })
+                            }
+                        }
+                        Text("Kondisi Air Lereng", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.geofield.maps.field.FieldTemplateCatalog.waterConditions.forEach { w ->
+                                FilterChip(selected = waterCond == w, onClick = { waterCond = w }, label = { Text(w, style = MaterialTheme.typography.labelSmall) })
+                            }
+                        }
+                    }
+                    com.geofield.maps.field.FieldFormTemplate.SAFETY_HSE -> {
+                        Text("Tingkat Risiko Bahaya", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.geofield.maps.field.FieldTemplateCatalog.riskLevels.forEach { lv ->
+                                FilterChip(selected = riskLevel == lv, onClick = { riskLevel = lv }, label = { Text(lv, style = MaterialTheme.typography.labelSmall) })
+                            }
+                        }
+                        Text("Kategori Bahaya", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.geofield.maps.field.FieldTemplateCatalog.hazardCategories.forEach { hc ->
+                                FilterChip(selected = hazardCat == hc, onClick = { hazardCat = hc }, label = { Text(hc, style = MaterialTheme.typography.labelSmall) })
+                            }
+                        }
+                        OutlinedTextField(
+                            value = picName,
+                            onValueChange = { picName = it },
+                            label = { Text("PIC / Penanggung Jawab") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    com.geofield.maps.field.FieldFormTemplate.PIT_SURVEY -> {
+                        Text("Jenis Titik Survey", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.geofield.maps.field.FieldTemplateCatalog.surveyPointTypes.forEach { st ->
+                                FilterChip(selected = surveyType == st, onClick = { surveyType = st }, label = { Text(st, style = MaterialTheme.typography.labelSmall) })
+                            }
+                        }
+                        OutlinedTextField(
+                            value = benchCode,
+                            onValueChange = { benchCode = it },
+                            label = { Text("Kode Patok / Target Bench RL") },
+                            placeholder = { Text("Contoh: BM-12 / RL 145") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                // Auto-Watermark Survey Photo Toggle
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Auto-Watermark Foto Survey AMM", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Stempel UTM, RL, Kompas, Grade & Tanggal otomatis", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = autoWatermarkEnabled, onCheckedChange = onToggleAutoWatermark)
+                }
 
                 OutlinedTextField(
                     value = description,
@@ -923,6 +1020,26 @@ fun PlacemarkEditorDialog(
 
                     val parsedAlt = elevationText.trim().replace(",", ".").toDoubleOrNull()
                     val sym = AvenzaSymbolCatalog.byId(symbolId)
+                    val mergedAttrs = draft.attributes.toMutableMap()
+                    mergedAttrs["_template"] = template.id
+                    when (template) {
+                        com.geofield.maps.field.FieldFormTemplate.GEOTEKNIK -> {
+                            if (dipDeg.isNotBlank()) mergedAttrs["Dip"] = dipDeg.trim()
+                            if (dipDirDeg.isNotBlank()) mergedAttrs["Dip_Dir"] = dipDirDeg.trim()
+                            if (rockType.isNotBlank()) mergedAttrs["Litologi"] = rockType
+                            if (waterCond.isNotBlank()) mergedAttrs["Kondisi_Air"] = waterCond
+                        }
+                        com.geofield.maps.field.FieldFormTemplate.SAFETY_HSE -> {
+                            if (riskLevel.isNotBlank()) mergedAttrs["Risiko"] = riskLevel
+                            if (hazardCat.isNotBlank()) mergedAttrs["Kategori_Bahaya"] = hazardCat
+                            if (picName.isNotBlank()) mergedAttrs["PIC"] = picName.trim()
+                        }
+                        com.geofield.maps.field.FieldFormTemplate.PIT_SURVEY -> {
+                            if (surveyType.isNotBlank()) mergedAttrs["Tipe_Survey"] = surveyType
+                            if (benchCode.isNotBlank()) mergedAttrs["Bench_RL"] = benchCode.trim()
+                        }
+                        else -> Unit
+                    }
                     onSave(
                         draft.copy(
                             title = title.trim().ifBlank { "Titik Tanpa Nama" },
@@ -934,6 +1051,7 @@ fun PlacemarkEditorDialog(
                             folderPath = folderPath.trim(),
                             symbolId = sym.id,
                             colorHex = sym.fallbackColorHex,
+                            attributes = mergedAttrs,
                             latitude = resolvedGeo?.latitude ?: 0.0,
                             longitude = resolvedGeo?.longitude ?: 0.0,
                             altitude = parsedAlt

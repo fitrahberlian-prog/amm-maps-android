@@ -138,6 +138,11 @@ fun AmmWearApp(
     onQuickMark: () -> Unit,
     onQuickMarkAtGeo: (Double, Double) -> Unit,
     onOpenQuickAdd: () -> Unit,
+    onOpenGloveQuickTag: () -> Unit = {},
+    onGloveTag: (String, String) -> Unit = { _, _ -> },
+    onToggleTriggerPhoneCamera: () -> Unit = {},
+    onToggleHapticRadar: () -> Unit = {},
+    onDismissGeofenceAlert: () -> Unit = {},
     onOpenPointList: () -> Unit,
     onRefreshSync: () -> Unit,
     onCycleSymbol: () -> Unit,
@@ -180,6 +185,7 @@ fun AmmWearApp(
                     onOpenStakeoutNav = { st -> onSelectNavPoint(st) },
                     onQuickMark = onQuickMark,
                     onOpenQuickAdd = onOpenQuickAdd,
+                    onOpenGloveQuickTag = onOpenGloveQuickTag,
                     onOpenPointList = onOpenPointList,
                     onRefreshSync = onRefreshSync
                 )
@@ -207,6 +213,12 @@ fun AmmWearApp(
                     onSubmit = onSubmitDraftPoint,
                     onBack = onBack
                 )
+                WearScreen.GLOVE_QUICK_TAG -> WearGloveQuickTagScreen(
+                    state = state,
+                    onGloveTag = onGloveTag,
+                    onToggleTriggerCamera = onToggleTriggerPhoneCamera,
+                    onBack = onBack
+                )
                 WearScreen.POINT_LIST -> WearPointListScreen(
                     state = state,
                     onSelectPoint = onSelectNavPoint,
@@ -215,10 +227,33 @@ fun AmmWearApp(
                 )
                 WearScreen.COMPASS_NAV -> WearCompassNavScreen(
                     state = state,
+                    onToggleHapticRadar = onToggleHapticRadar,
                     onOpenOnWatchMap = { state.navTarget?.let { onOpenMapViewer(it) } },
                     onFocusOnPhone = onFocusTargetOnPhone,
                     onBack = onBack
                 )
+            }
+
+            // v5.0 Geofence Red Emergency Banner overlay on Watch
+            state.geofenceAlert?.let { alert ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 22.dp, start = 18.dp, end = 18.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xF0DC2626))
+                        .clickable { onDismissGeofenceAlert() }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (alert.isInside) "⚠️ ZONA ${alert.zoneName.take(16)}!" else "⚠️ ${alert.distanceMeters.toInt()}m ke ${alert.zoneName.take(14)}",
+                        color = Color.White,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2
+                    )
+                }
             }
 
             // Round-safe floating feedback toast pill
@@ -384,6 +419,7 @@ private fun WearDashboardScreen(
     onOpenStakeoutNav: (SyncedPoint) -> Unit,
     onQuickMark: () -> Unit,
     onOpenQuickAdd: () -> Unit,
+    onOpenGloveQuickTag: () -> Unit = {},
     onOpenPointList: () -> Unit,
     onRefreshSync: () -> Unit
 ) {
@@ -500,6 +536,21 @@ private fun WearDashboardScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            // v5.0 1-Tap Glove Quick Tag + Remote Camera chip
+            item {
+                Chip(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onOpenGloveQuickTag,
+                    colors = ChipDefaults.primaryChipColors(
+                        backgroundColor = Color(0xFF047857),
+                        contentColor = Color.White
+                    ),
+                    icon = { Icon(Icons.Default.AddCircle, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Quick Tag 1-Tap", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
+                    secondaryLabel = { Text("SAP 1/2/3/LG + Kamera HP", fontSize = 9.5.sp) }
+                )
             }
 
             // Active synced Stakeout target (1-tap compass guidance!)
@@ -1077,6 +1128,7 @@ private fun WearPointListScreen(
 @Composable
 private fun WearCompassNavScreen(
     state: WearUiState,
+    onToggleHapticRadar: () -> Unit = {},
     onOpenOnWatchMap: () -> Unit,
     onFocusOnPhone: () -> Unit,
     onBack: () -> Unit
@@ -1243,6 +1295,22 @@ private fun WearCompassNavScreen(
             }
 
             item {
+                CompactChip(
+                    onClick = onToggleHapticRadar,
+                    colors = ChipDefaults.primaryChipColors(
+                        backgroundColor = if (state.hapticRadarEnabled) Color(0xFF065F46) else Color(0xFF1E293B)
+                    ),
+                    label = {
+                        Text(
+                            if (state.hapticRadarEnabled) "Radar Getar: ON" else "Radar Getar: OFF",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                )
+            }
+
+            item {
                 Chip(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = onOpenOnWatchMap,
@@ -1268,6 +1336,92 @@ private fun WearCompassNavScreen(
                     colors = ChipDefaults.secondaryChipColors(backgroundColor = Color(0xFF1E293B)),
                     icon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(14.dp)) },
                     label = { Text("Daftar Titik", fontSize = 11.sp) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WearGloveQuickTagScreen(
+    state: WearUiState,
+    onGloveTag: (String, String) -> Unit,
+    onToggleTriggerCamera: () -> Unit,
+    onBack: () -> Unit
+) {
+    val listState = rememberScalingLazyListState()
+    val listPadding = rememberRoundListPadding()
+    val presets = listOf(
+        Triple("SAP 1", "red_pin", Color(0xFFDC2626)),
+        Triple("SAP 2", "orange_pin", Color(0xFFEA580C)),
+        Triple("SAP 3", "yellow_pin", Color(0xFFCA8A04)),
+        Triple("Low grade", "green_pin", Color(0xFF15803D)),
+        Triple("Hazard", "Alert", Color(0xFF991B1B))
+    )
+
+    Scaffold(
+        timeText = { WearClockBar() },
+        positionIndicator = { PositionIndicator(scalingLazyListState = listState) }
+    ) {
+        ScalingLazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            state = listState,
+            contentPadding = listPadding,
+            autoCentering = AutoCenteringParams(itemIndex = 0),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            item {
+                Text(
+                    text = "1-Tap Sarung Tangan",
+                    color = AccentCyan,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            item {
+                CompactChip(
+                    onClick = onToggleTriggerCamera,
+                    colors = ChipDefaults.primaryChipColors(
+                        backgroundColor = if (state.triggerPhoneCameraOnGloveTag) Color(0xFF0284C7) else Color(0xFF1E293B)
+                    ),
+                    label = {
+                        Text(
+                            if (state.triggerPhoneCameraOnGloveTag) "Picu Kamera HP: ON" else "Picu Kamera HP: OFF",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                )
+            }
+
+            items(presets) { (label, symId, bgColor) ->
+                Chip(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { onGloveTag(label, symId) },
+                    colors = ChipDefaults.primaryChipColors(
+                        backgroundColor = bgColor,
+                        contentColor = Color.White
+                    ),
+                    label = {
+                        Text(
+                            text = label,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                )
+            }
+
+            item {
+                CompactChip(
+                    onClick = onBack,
+                    colors = ChipDefaults.secondaryChipColors(backgroundColor = Color(0xFF1E293B)),
+                    icon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                    label = { Text("Kembali", fontSize = 11.sp) }
                 )
             }
         }

@@ -13,8 +13,8 @@ android {
         applicationId = "com.geofield.maps"
         minSdk = 26
         targetSdk = 34
-        versionCode = 30
-        versionName = "3.0.0"
+        versionCode = 50
+        versionName = "5.0.0"
     }
 
     signingConfigs {
@@ -85,6 +85,12 @@ dependencies {
     implementation("androidx.wear:wear:1.3.0")
     implementation("androidx.wear.compose:compose-material:1.4.0")
     implementation("androidx.wear.compose:compose-foundation:1.4.0")
+
+    // Wear OS Tile (Swipe-left quick UTM / RL / Quick Tag widget)
+    implementation("androidx.wear.tiles:tiles:1.4.0")
+    implementation("androidx.wear.protolayout:protolayout:1.2.1")
+    implementation("androidx.wear.protolayout:protolayout-material:1.2.1")
+    implementation("com.google.guava:guava:32.1.3-android")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")

@@ -34,6 +34,7 @@ enum class WearScreen {
     DASHBOARD,
     MAP_VIEWER,
     QUICK_ADD,
+    GLOVE_QUICK_TAG,
     POINT_LIST,
     COMPASS_NAV
 }
@@ -85,7 +86,11 @@ data class WearUiState(
     val draftMethodIdx: Int = 0,
     val draftAssayCenti: Int? = null,
     // Active navigation target
-    val navTarget: SyncedPoint? = null
+    val navTarget: SyncedPoint? = null,
+    // v5.0 Pit Safety & Glove Quick Tagging
+    val geofenceAlert: com.geofield.maps.wear.sync.WearGeofenceAlert? = null,
+    val hapticRadarEnabled: Boolean = true,
+    val triggerPhoneCameraOnGloveTag: Boolean = true
 ) {
     val draftSymbol: WearSymbolChoice get() = WearFieldChoices.symbols[draftSymbolIdx % WearFieldChoices.symbols.size]
     val draftGrade: String get() = WearFieldChoices.grades[draftGradeIdx % WearFieldChoices.grades.size]
@@ -114,6 +119,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<WearUiState> = _uiState.asStateFlow()
 
     private var watchForeground = false
+    private var lastRadarPulseMs = 0L
 
     init {
         if (!initialBatterySaver) {
@@ -130,6 +136,18 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
             ) { gps, az, singleFix, map, link ->
                 SensorSyncTuple(gps, az, singleFix, map, link)
             }.collect { (gps, az, singleFix, map, link) ->
+                // Persist latest UTM/RL/Map for Wear OS Tile (swipe-left widget)
+                if (gps != null) {
+                    val utm = com.geofield.maps.wear.geo.WearGeoMath.wgs84ToUtm(gps.latitude, gps.longitude)
+                    val utmStr = String.format(Locale.US, "%d%s %.0fE %.0fN", utm.zone, if (utm.isSouthern) "S" else "N", utm.easting, utm.northing)
+                    val elevStr = (gps.altitude ?: _uiState.value.elevation.elevationMeters)?.let { String.format(Locale.US, "RL %.1f m", it) } ?: "RL —"
+                    prefs.edit()
+                        .putString("tile_last_utm", utmStr)
+                        .putString("tile_last_elev", elevStr)
+                        .putString("tile_last_map", map.mapName)
+                        .apply()
+                }
+
                 _uiState.update { state ->
                     val updatedNav = state.navTarget?.let { target ->
                         if (target.id == "stakeout_active") {
@@ -146,6 +164,23 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                         phoneLink = link,
                         navTarget = updatedNav
                     )
+                }
+
+                // v5.0 Haptic Stakeout Radar pulse when actively navigating to target
+                val cur = _uiState.value
+                val tgt = cur.navTarget
+                if (cur.screen == WearScreen.COMPASS_NAV && cur.hapticRadarEnabled && !cur.batterySaverEnabled && gps != null && tgt != null) {
+                    val dist = com.geofield.maps.wear.geo.WearGeoMath.distanceMeters(gps.latitude, gps.longitude, tgt.latitude, tgt.longitude)
+                    maybePulseHapticRadar(dist)
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            syncClient.geofenceAlert.collect { alert ->
+                _uiState.update { it.copy(geofenceAlert = alert) }
+                if (alert != null) {
+                    vibrateGeofenceSos()
                 }
             }
         }
@@ -367,7 +402,7 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(screen = WearScreen.POINT_LIST) }
                 true
             }
-            WearScreen.MAP_VIEWER, WearScreen.QUICK_ADD, WearScreen.POINT_LIST -> {
+            WearScreen.MAP_VIEWER, WearScreen.QUICK_ADD, WearScreen.GLOVE_QUICK_TAG, WearScreen.POINT_LIST -> {
                 syncClient.clearDetailTile()
                 _uiState.update { it.copy(screen = WearScreen.DASHBOARD, focusedMapPoint = null) }
                 true
@@ -572,20 +607,105 @@ class WearViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun vibrateConfirm() {
-        // Skip motor vibration in Battery Saver mode
-        if (_uiState.value.batterySaverEnabled) return
+    fun toggleHapticRadar() {
+        _uiState.update { it.copy(hapticRadarEnabled = !it.hapticRadarEnabled) }
+    }
+
+    fun toggleTriggerPhoneCamera() {
+        _uiState.update { it.copy(triggerPhoneCameraOnGloveTag = !it.triggerPhoneCameraOnGloveTag) }
+    }
+
+    fun dismissGeofenceAlert() {
+        syncClient.dismissGeofenceAlert()
+        _uiState.update { it.copy(geofenceAlert = null) }
+    }
+
+    /**
+     * 1-Tap Glove-Friendly Quick Tag: logs GPS point with preset Grade/Hazard and optionally
+     * triggers remote camera shutter on the connected Android phone.
+     */
+    fun quickGloveTag(presetLabel: String, symbolId: String) {
+        val state = _uiState.value
+        val gps = state.gpsFix
+        if (gps == null) {
+            if (state.hasLocationPermission) requestOneShotGps()
+            showBanner("Mengunci GPS jam... coba lagi")
+            return
+        }
+        viewModelScope.launch {
+            val grade = if (presetLabel == "Hazard") "" else presetLabel
+            val title = "$presetLabel #${state.mapState.totalPointCount + 1}"
+            val payload = WatchPointPayload(
+                mapId = state.mapState.mapId,
+                title = title,
+                description = "1-Tap Glove Tag dari Wear OS",
+                symbolId = symbolId,
+                oreGrade = grade,
+                miningMethod = "",
+                assayValue = "",
+                latitude = gps.latitude,
+                longitude = gps.longitude,
+                altitude = state.elevation.elevationMeters ?: gps.altitude,
+                accuracyMeters = gps.accuracyMeters.takeIf { it > 0f }
+            )
+            val res = syncClient.sendPointToPhone(payload)
+            if (state.triggerPhoneCameraOnGloveTag) {
+                syncClient.sendRemoteCameraTrigger(title, grade)
+            }
+            vibrateConfirm()
+            val camNote = if (state.triggerPhoneCameraOnGloveTag) " + Kamera HP" else ""
+            showBanner(
+                if (res == PointSendResult.SENT_IMMEDIATELY) "$title tersimpan$camNote"
+                else "$title antre kirim ke HP"
+            )
+        }
+    }
+
+    private fun maybePulseHapticRadar(distanceMeters: Double) {
+        if (distanceMeters > 25.0) return
+        val intervalMs = when {
+            distanceMeters < 2.0 -> 700L
+            distanceMeters < 6.0 -> 1200L
+            distanceMeters < 15.0 -> 2000L
+            else -> 3200L
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastRadarPulseMs < intervalMs) return
+        lastRadarPulseMs = now
+        val dur = if (distanceMeters < 2.0) 260L else 60L
+        vibrateCustom(dur)
+    }
+
+    private fun vibrateGeofenceSos() {
         runCatching {
             val ctx = getApplication<Application>()
             val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val mgr = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                mgr?.defaultVibrator
+                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
             } else {
                 @Suppress("DEPRECATION")
                 ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             }
-            vibrator?.vibrate(VibrationEffect.createOneShot(65L, VibrationEffect.DEFAULT_AMPLITUDE))
+            vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 260, 120, 260, 120, 420), -1))
         }
+    }
+
+    private fun vibrateCustom(durationMs: Long) {
+        runCatching {
+            val ctx = getApplication<Application>()
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                (ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+            vibrator?.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
+    }
+
+    private fun vibrateConfirm() {
+        // Skip motor vibration in Battery Saver mode
+        if (_uiState.value.batterySaverEnabled) return
+        vibrateCustom(65L)
     }
 
     override fun onCleared() {

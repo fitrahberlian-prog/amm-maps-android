@@ -13,6 +13,8 @@ object WearSyncPaths {
     const val MSG_FOCUS_POINT = "/amm/focus_point"
     const val MSG_REQUEST_MAP_TILE = "/amm/request_map_tile"
     const val MSG_MAP_TILE_RESPONSE = "/amm/map_tile_response"
+    const val MSG_REMOTE_CAMERA = "/amm/remote_camera"
+    const val MSG_GEOFENCE_ALERT = "/amm/geofence_alert"
     const val KEY_PAYLOAD = "payload_json"
     const val KEY_TIMESTAMP = "updated_at"
     const val KEY_MAP_ID = "map_id"
@@ -22,6 +24,7 @@ object WearSyncPaths {
 sealed interface PhoneWearEvent {
     data class PointAddedFromWatch(val mapId: String, val pointId: String, val title: String) : PhoneWearEvent
     data class FocusPointRequested(val mapId: String, val pointId: String) : PhoneWearEvent
+    data class RemoteCameraRequested(val pointTitle: String, val grade: String) : PhoneWearEvent
     data object SyncRequested : PhoneWearEvent
 }
 

@@ -221,6 +221,9 @@ class MainActivity : ComponentActivity() {
                             UiEvent.OpenMockLocationSettings -> {
                                 openMockLocationSettings()
                             }
+                            UiEvent.LaunchRemoteCamera -> {
+                                requestAndTakeCameraPhoto()
+                            }
                         }
                     }
                 }

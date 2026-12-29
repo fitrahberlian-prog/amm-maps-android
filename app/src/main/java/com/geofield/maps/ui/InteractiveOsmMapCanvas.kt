@@ -88,6 +88,9 @@ fun InteractiveOsmMapCanvas(
     measureGeoPoints: List<GeoPoint>,
     selectedPlacemarkId: String?,
     stakeoutTarget: com.geofield.maps.geopdf.StakeoutTarget? = null,
+    showLabels: Boolean = true,
+    trackPoints: List<com.geofield.maps.field.TrackPoint> = emptyList(),
+    hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
     jumpRequest: OsmJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
     onCrosshairGeoChanged: (GeoPoint) -> Unit,
@@ -560,7 +563,7 @@ fun InteractiveOsmMapCanvas(
                     drawCircle(c, 12f, sp)
                 }
 
-                if (isSelected || drawAllLabels) {
+                if (isSelected || (showLabels && drawAllLabels)) {
                     val labelY = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
                         sp.y - iconSizePx - 6f
                     } else {
@@ -574,6 +577,31 @@ fun InteractiveOsmMapCanvas(
                         bgPaint = labelBgPaint
                     )
                 }
+            }
+
+            // 5A. Draw Recorded GPS Track & Circular Geofence Hazard Zones
+            if (trackPoints.size >= 2) {
+                val tPath = Path()
+                trackPoints.forEachIndexed { idx, tp ->
+                    val s = geoToScreen(tp.latitude, tp.longitude)
+                    if (idx == 0) tPath.moveTo(s.x, s.y) else tPath.lineTo(s.x, s.y)
+                }
+                drawPath(tPath, Color(0xAA0C4A6E), style = Stroke(width = 9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(tPath, Color(0xFF38BDF8), style = Stroke(width = 5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            for (hz in hazardZones) {
+                val c = hz.center ?: continue
+                if (!hz.isEnabled) continue
+                val cScr = geoToScreen(c.latitude, c.longitude)
+                val eScr = geoToScreen(c.latitude + hz.radiusMeters / 111320.0, c.longitude)
+                val radPx = hypot((eScr.x - cScr.x).toDouble(), (eScr.y - cScr.y).toDouble()).toFloat().coerceAtLeast(10f)
+                drawCircle(color = Color(0x33DC2626), radius = radPx, center = cScr)
+                drawCircle(
+                    color = Color(0xFFEF4444),
+                    radius = radPx,
+                    center = cScr,
+                    style = Stroke(width = 4f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f))
+                )
             }
 
             // 5B. Draw active Stakeout Target Reticle & GPS guidance line

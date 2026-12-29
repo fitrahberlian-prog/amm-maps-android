@@ -117,6 +117,11 @@ fun MapViewerScreen(
     var showThemeDialog by remember { mutableStateOf(false) }
     var showCompassDialog by remember { mutableStateOf(false) }
     var showLocationSourceDialog by remember { mutableStateOf(false) }
+    var showNtripDialog by remember { mutableStateOf(false) }
+    var showLaserDialog by remember { mutableStateOf(false) }
+    var showTrackDialog by remember { mutableStateOf(false) }
+    var showGeofenceDialog by remember { mutableStateOf(false) }
+    var showOfflineCacheDialog by remember { mutableStateOf(false) }
     var dismissedCompassAlert by remember { mutableStateOf(false) }
     var showCalibrationCoordDialogForPoint by remember { mutableIntStateOf(0) }
     var zoomCommand by remember { mutableStateOf(0 to 1f) }
@@ -191,6 +196,9 @@ fun MapViewerScreen(
                 measureGeoPoints = state.osmMeasurePoints,
                 selectedPlacemarkId = state.selectedPlacemark?.id,
                 stakeoutTarget = state.stakeoutTarget,
+                showLabels = state.showMapLabels,
+                trackPoints = state.trackSession.points,
+                hazardZones = state.hazardZones,
                 jumpRequest = state.osmJump,
                 zoomCommandNonce = zoomCommand,
                 onCrosshairGeoChanged = { viewModel.updateOsmCrosshairGeo(it) },
@@ -212,6 +220,9 @@ fun MapViewerScreen(
                 measurePoints = state.measurePoints,
                 selectedPlacemarkId = state.selectedPlacemark?.id,
                 stakeoutTarget = state.stakeoutTarget,
+                showLabels = state.showMapLabels,
+                trackPoints = state.trackSession.points,
+                hazardZones = state.hazardZones,
                 cameraJump = state.cameraJump,
                 zoomCommandNonce = zoomCommand,
                 onCrosshairChanged = { viewModel.updateCrosshairPagePoint(it) },
@@ -305,16 +316,59 @@ fun MapViewerScreen(
                         ) {
                             DropdownMenuItem(
                                 text = {
-                                    val srcLabel = if (state.locationSourceMode == LocationSourceMode.EXTERNAL_RTK_MOCK) {
-                                        "RTK Eksternal"
-                                    } else {
-                                        "GPS HP"
+                                    val srcLabel = when (state.locationSourceMode) {
+                                        LocationSourceMode.EXTERNAL_NTRIP_BT -> "NTRIP/BT RTK"
+                                        LocationSourceMode.EXTERNAL_RTK_MOCK -> "RTK Mock"
+                                        LocationSourceMode.PHONE_GPS -> "GPS HP"
                                     }
                                     Text("Sumber Lokasi ($srcLabel)")
                                 },
                                 onClick = {
                                     showMenu = false
                                     showLocationSourceDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Klien NTRIP / Bluetooth RTK") },
+                                onClick = {
+                                    showMenu = false
+                                    showNtripDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (state.showMapLabels) "Label Peta: Tampil (Ketuk Matikan)" else "Label Peta: Tersembunyi (Ketuk Tampilkan)") },
+                                onClick = {
+                                    showMenu = false
+                                    viewModel.toggleShowMapLabels()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Rekam Jejak & Profil Elevasi") },
+                                onClick = {
+                                    showMenu = false
+                                    showTrackDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Geofencing & Zona Bahaya (${state.hazardZones.count { it.isEnabled }})") },
+                                onClick = {
+                                    showMenu = false
+                                    showGeofenceDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Laser Rangefinder Offset 3D") },
+                                onClick = {
+                                    showMenu = false
+                                    showLaserDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Simpan Peta Offline (Tile Cache)") },
+                                onClick = {
+                                    showMenu = false
+                                    viewModel.refreshOfflineCacheSize()
+                                    showOfflineCacheDialog = true
                                 }
                             )
                             if (isOsm) {
@@ -389,7 +443,7 @@ fun MapViewerScreen(
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
-                    val isExternalRtk = state.locationSourceMode == LocationSourceMode.EXTERNAL_RTK_MOCK
+                    val isExternalRtk = state.locationSourceMode.isExternalRtk
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -449,6 +503,7 @@ fun MapViewerScreen(
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = when {
+                                gpsState.rtkFixQuality != null -> Color(gpsState.rtkFixQuality.colorHex)
                                 isExternalRtk && gpsState.hasFix && gpsState.isMockLocation -> Color(0xFF047857)
                                 isExternalRtk && gpsState.isTracking -> Color(0xFFB45309)
                                 gpsState.hasFix -> Color(0xFF1E3A8A)
@@ -470,6 +525,12 @@ fun MapViewerScreen(
                                 Spacer(Modifier.width(3.dp))
                                 Text(
                                     text = when {
+                                        gpsState.rtkFixQuality != null -> {
+                                            val cm = gpsState.accuracyMeters?.let {
+                                                if (it < 1f) String.format(Locale.US, " ±%.0fcm", it * 100f) else String.format(Locale.US, " ±%.1fm", it)
+                                            } ?: ""
+                                            "${gpsState.rtkFixQuality.shortBadge}$cm"
+                                        }
                                         isExternalRtk && gpsState.hasFix && gpsState.isMockLocation -> {
                                             val acc = gpsState.accuracyMeters
                                             if (acc != null && acc < 1f) {
@@ -680,7 +741,72 @@ fun MapViewerScreen(
             when (state.toolMode) {
                 MapToolMode.NORMAL -> {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        // v5.0 Geofence Hazard Alert Red Banner
+                        state.geofenceAlert?.let { alert ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xEEB91C1C),
+                                shadowElevation = 8.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showGeofenceDialog = true }
+                            ) {
+                                Text(
+                                    text = if (alert.isInside) {
+                                        "⚠️ BAHAYA! ANDA MASUK ZONA ${alert.zoneName.uppercase()} (${alert.kind.label})"
+                                    } else {
+                                        "⚠️ PERINGATAN: ${alert.distanceToEdgeMeters.toInt()}m dari ${alert.zoneName} (${alert.kind.label})"
+                                    },
+                                    color = Color.White,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                )
+                            }
+                        }
+
                         state.stakeoutTarget?.let { stTarget ->
+                            if (state.showBullseyeMode) {
+                                StakeoutBullseyeCard(
+                                    target = stTarget,
+                                    gps = gpsState,
+                                    voiceEnabled = state.stakeoutVoiceEnabled,
+                                    onToggleVoice = { viewModel.toggleStakeoutVoice() },
+                                    onCloseBullseye = { viewModel.toggleBullseyeMode() }
+                                )
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xEE0F172A),
+                                        modifier = Modifier.clickable { viewModel.toggleBullseyeMode() }
+                                    ) {
+                                        Text(
+                                            text = "🎯 Mode Bullseye (cm)",
+                                            color = Color(0xFFFB923C),
+                                            fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xEE0F172A),
+                                        modifier = Modifier.clickable { viewModel.toggleStakeoutVoice() }
+                                    ) {
+                                        Text(
+                                            text = if (state.stakeoutVoiceEnabled) "🔊 Suara: ON" else "🔇 Suara: OFF",
+                                            color = if (state.stakeoutVoiceEnabled) Color(0xFF4ADE80) else Color(0xFF94A3B8),
+                                            fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
                             StakeoutHudCard(
                                 target = stTarget,
                                 gpsState = gpsState,
@@ -934,6 +1060,8 @@ fun MapViewerScreen(
             gpsState = gpsState,
             selectedUtmZone = state.selectedUtmZone,
             recentSymbolIds = state.recentSymbolIds,
+            autoWatermarkEnabled = state.autoWatermarkEnabled,
+            onToggleAutoWatermark = { viewModel.setAutoWatermarkEnabled(it) },
             onTakeCameraPhoto = onTakeCameraPhotoClick,
             onPickGalleryPhoto = onPickGalleryPhotoClick,
             onRemovePhoto = { viewModel.removePhotoFromDraft() },
@@ -1075,12 +1203,86 @@ fun MapViewerScreen(
             isReceivingExternalMock = gpsState.isMockLocation && gpsState.hasFix,
             onSelectMode = { mode ->
                 viewModel.setLocationSourceMode(mode, openSettingsIfExternal = true)
-                if (!gpsState.isTracking) {
+                if (!gpsState.isTracking && mode != LocationSourceMode.EXTERNAL_NTRIP_BT) {
                     onRequestGpsClick()
                 }
             },
             onOpenDeveloperSettings = { viewModel.requestOpenMockLocationSettings() },
+            onOpenNtripSetup = { showNtripDialog = true },
             onDismiss = { showLocationSourceDialog = false }
+        )
+    }
+
+    if (showNtripDialog) {
+        NtripRtkSetupDialog(
+            initialConfig = state.ntripConfig,
+            status = state.ntripStatus,
+            pairedDevices = remember(showNtripDialog) { viewModel.listPairedBluetoothDevices() },
+            onConnect = { cfg -> viewModel.connectNtripRtk(cfg) },
+            onDisconnect = { viewModel.disconnectNtripRtk() },
+            onDismiss = { showNtripDialog = false }
+        )
+    }
+
+    if (showLaserDialog) {
+        val originGeo = if (gpsState.hasFix) {
+            com.geofield.maps.geopdf.GeoPoint(gpsState.latitude!!, gpsState.longitude!!, gpsState.altitude)
+        } else crosshairGeo
+        LaserRangefinderOffsetDialog(
+            originGeo = originGeo,
+            utmZone = state.selectedUtmZone,
+            compassAzimuth = compassState.azimuthDeg,
+            pairedDevices = remember(showLaserDialog) { viewModel.listPairedBluetoothDevices() },
+            onReadBluetoothShot = { addr, onParsed -> viewModel.readBluetoothLaserShot(addr, onParsed) },
+            onCreateOffsetPlacemark = { res, shot ->
+                showLaserDialog = false
+                viewModel.createLaserOffsetPlacemark(res, shot)
+            },
+            onDismiss = { showLaserDialog = false }
+        )
+    }
+
+    if (showTrackDialog) {
+        TrackRecorderDialog(
+            session = state.trackSession,
+            onStartOrResume = {
+                if (!gpsState.isTracking) onRequestGpsClick()
+                viewModel.startOrResumeTrack()
+            },
+            onPause = { viewModel.pauseTrack() },
+            onStopAndReset = { viewModel.resetTrack() },
+            onToggleAutoPause = { viewModel.setTrackAutoPause(it) },
+            onExportGpx = { viewModel.exportTrackGpx() },
+            onExportKml = { viewModel.exportTrackKml() },
+            onDismiss = { showTrackDialog = false }
+        )
+    }
+
+    if (showGeofenceDialog) {
+        val centerGeo = if (gpsState.hasFix) {
+            com.geofield.maps.geopdf.GeoPoint(gpsState.latitude!!, gpsState.longitude!!, gpsState.altitude)
+        } else crosshairGeo
+        GeofenceHazardDialog(
+            zones = state.hazardZones,
+            activeAlert = state.geofenceAlert,
+            kmlLayers = state.kmlLayers,
+            currentCenterGeo = centerGeo,
+            onAddCircleZone = { name, kind, c, r -> viewModel.addCircularHazardZone(name, kind, c, r) },
+            onAddLayerZone = { layer, kind -> viewModel.addLayerHazardZone(layer, kind) },
+            onToggleZone = { viewModel.toggleHazardZone(it) },
+            onDeleteZone = { viewModel.deleteHazardZone(it) },
+            onDismiss = { showGeofenceDialog = false }
+        )
+    }
+
+    if (showOfflineCacheDialog) {
+        OfflineTileCacheDialog(
+            currentStyle = state.osmBasemapStyle,
+            progress = state.offlineCacheProgress,
+            cacheSizeMb = state.offlineCacheSizeMb,
+            onStartDownload = { style, minZ, maxZ -> viewModel.downloadOfflineTiles(style, minZ, maxZ) },
+            onClearCache = { viewModel.clearOfflineTileCache() },
+            onDismiss = { showOfflineCacheDialog = false }
         )
     }
 

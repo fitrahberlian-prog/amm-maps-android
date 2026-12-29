@@ -1,0 +1,218 @@
+package com.geofield.maps.field
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.media.ExifInterface
+import com.geofield.maps.geopdf.IndonesiaUtmZone
+import com.geofield.maps.geopdf.ProjectionMath
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+data class PhotoWatermarkInfo(
+    val title: String,
+    val templateLabel: String,
+    val latitude: Double,
+    val longitude: Double,
+    val altitudeMeters: Double?,
+    val utmZone: IndonesiaUtmZone,
+    val azimuthDeg: Float?,
+    val oreGrade: String,
+    val miningMethod: String,
+    val assayValue: String,
+    val extraSummary: String = "",
+    val rtkBadge: String? = null,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
+/**
+ * Stamps a crisp PT Antareja Mahada Makmur (AMM) Survey Geotag Watermark directly onto
+ * field photos (UTM E/N/Zone, Lat/Lon, Elevation RL, Compass Bearing, Grade/Assay, Timestamp).
+ */
+object PhotoWatermarkEngine {
+
+    fun applySurveyWatermark(photoFile: File, info: PhotoWatermarkInfo): Boolean {
+        return try {
+            if (!photoFile.exists() || photoFile.length() == 0L) return false
+
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(photoFile.absolutePath, opts)
+            var sample = 1
+            val maxDim = maxOf(opts.outWidth, opts.outHeight)
+            while (maxDim / sample > 2200) sample *= 2
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inMutable = true
+            }
+            var bmp = BitmapFactory.decodeFile(photoFile.absolutePath, decodeOpts) ?: return false
+
+            // Respect EXIF orientation before stamping text upright
+            val rotation = readExifRotation(photoFile)
+            if (rotation != 0f) {
+                val m = Matrix().apply { postRotate(rotation) }
+                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                if (rotated !== bmp) {
+                    bmp.recycle()
+                    bmp = rotated
+                }
+            }
+            if (!bmp.isMutable) {
+                val copy = bmp.copy(Bitmap.Config.ARGB_8888, true)
+                bmp.recycle()
+                bmp = copy
+            }
+
+            val canvas = Canvas(bmp)
+            val w = bmp.width.toFloat()
+            val h = bmp.height.toFloat()
+            val unit = (minOf(w, h) / 42f).coerceIn(14f, 46f)
+            val pad = unit * 0.7f
+
+            // Top-right AMM corporate badge
+            val badgeText = "PT ANTAREJA MAHADA MAKMUR • AMM MAPS"
+            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = unit * 0.85f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val badgeW = badgePaint.measureText(badgeText) + pad * 2.2f
+            val badgeH = unit * 1.9f
+            val badgeRect = RectF(w - badgeW - pad, pad, w - pad, pad + badgeH)
+            val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(215, 10, 54, 34) // AMM Forest Dark
+            }
+            val badgeBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = (unit * 0.08f).coerceAtLeast(1.5f)
+                color = Color.argb(230, 52, 211, 153)
+            }
+            canvas.drawRoundRect(badgeRect, unit * 0.45f, unit * 0.45f, badgeBg)
+            canvas.drawRoundRect(badgeRect, unit * 0.45f, unit * 0.45f, badgeBorder)
+            canvas.drawText(
+                badgeText,
+                badgeRect.left + pad * 1.1f,
+                badgeRect.centerY() + badgePaint.textSize * 0.35f,
+                badgePaint
+            )
+
+            // Build bottom survey info lines
+            val utm = ProjectionMath.wgs84ToUtm(
+                info.latitude,
+                info.longitude,
+                forcedZone = info.utmZone.zone,
+                forcedSouthern = info.utmZone.isSouthern
+            )
+            val hemi = if (utm.isSouthern) "S" else "N"
+            val dateStr = SimpleDateFormat("dd MMM yyyy  HH:mm:ss", Locale("id", "ID")).format(Date(info.timestampMs))
+            val elevPart = info.altitudeMeters?.let { String.format(Locale.US, "RL %.2f m", it) } ?: "RL —"
+            val azPart = info.azimuthDeg?.let { String.format(Locale.US, "Az %.0f°", it) } ?: ""
+            val rtkPart = info.rtkBadge?.let { " [$it]" } ?: ""
+
+            val lines = mutableListOf<String>()
+            val headerTitle = buildString {
+                append(info.title.ifBlank { "Titik Lapangan" })
+                if (info.templateLabel.isNotBlank()) append("  •  ${info.templateLabel}")
+            }
+            lines.add(headerTitle)
+            lines.add(
+                String.format(
+                    Locale.US,
+                    "UTM %d%s: E %.2f  N %.2f  |  %s%s",
+                    utm.zone, hemi, utm.easting, utm.northing, elevPart, rtkPart
+                )
+            )
+            lines.add(
+                String.format(
+                    Locale.US,
+                    "WGS84: %.6f, %.6f%s  |  %s",
+                    info.latitude, info.longitude,
+                    if (azPart.isNotEmpty()) "  •  $azPart" else "",
+                    dateStr
+                )
+            )
+            val miningParts = mutableListOf<String>()
+            if (info.oreGrade.isNotBlank()) miningParts.add("Grade: ${info.oreGrade}")
+            if (info.miningMethod.isNotBlank()) miningParts.add("Metode: ${info.miningMethod}")
+            if (info.assayValue.isNotBlank()) miningParts.add("Assay: ${info.assayValue}")
+            if (info.extraSummary.isNotBlank()) miningParts.add(info.extraSummary)
+            if (miningParts.isNotEmpty()) {
+                lines.add(miningParts.joinToString("  •  "))
+            }
+
+            val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(167, 243, 208)
+                textSize = unit * 1.05f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val monoPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = unit * 0.90f
+                typeface = Typeface.MONOSPACE
+            }
+            val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(253, 224, 71)
+                textSize = unit * 0.92f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+
+            val lineHeight = unit * 1.42f
+            val boxH = lines.size * lineHeight + pad * 1.5f
+            val boxRect = RectF(pad, h - boxH - pad, w - pad, h - pad)
+            val boxBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(196, 8, 15, 26)
+            }
+            canvas.drawRoundRect(boxRect, unit * 0.5f, unit * 0.5f, boxBg)
+
+            // Green vertical accent bar on left edge of box
+            val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.rgb(16, 185, 129)
+            }
+            canvas.drawRoundRect(
+                RectF(boxRect.left, boxRect.top, boxRect.left + unit * 0.25f, boxRect.bottom),
+                unit * 0.15f,
+                unit * 0.15f,
+                barPaint
+            )
+
+            var y = boxRect.top + pad * 0.75f + lineHeight * 0.78f
+            lines.forEachIndexed { idx, line ->
+                val p = when {
+                    idx == 0 -> titlePaint
+                    idx == lines.lastIndex && miningParts.isNotEmpty() -> accentPaint
+                    else -> monoPaint
+                }
+                canvas.drawText(line, boxRect.left + pad * 1.0f, y, p)
+                y += lineHeight
+            }
+
+            FileOutputStream(photoFile).use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+            bmp.recycle()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readExifRotation(file: File): Float {
+        return runCatching {
+            val exif = ExifInterface(file.absolutePath)
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        }.getOrDefault(0f)
+    }
+}

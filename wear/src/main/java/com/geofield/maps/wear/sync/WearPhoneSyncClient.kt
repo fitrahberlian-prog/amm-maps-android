@@ -38,11 +38,21 @@ object WearProtocolPaths {
     const val MSG_FOCUS_POINT = "/amm/focus_point"
     const val MSG_REQUEST_MAP_TILE = "/amm/request_map_tile"
     const val MSG_MAP_TILE_RESPONSE = "/amm/map_tile_response"
+    const val MSG_REMOTE_CAMERA = "/amm/remote_camera"
+    const val MSG_GEOFENCE_ALERT = "/amm/geofence_alert"
     const val KEY_PAYLOAD = "payload_json"
     const val KEY_TIMESTAMP = "updated_at"
     const val KEY_MAP_ID = "map_id"
     const val KEY_MAP_IMAGE_ASSET = "map_image_asset"
 }
+
+data class WearGeofenceAlert(
+    val zoneName: String,
+    val kind: String,
+    val isInside: Boolean,
+    val distanceMeters: Double,
+    val timestampMs: Long = System.currentTimeMillis()
+)
 
 data class SyncedPoint(
     val id: String,
@@ -164,10 +174,40 @@ class WearPhoneSyncClient(context: Context) :
     private val _phoneLink = MutableStateFlow(PhoneLinkState())
     val phoneLink: StateFlow<PhoneLinkState> = _phoneLink.asStateFlow()
 
+    private val _geofenceAlert = MutableStateFlow<WearGeofenceAlert?>(null)
+    val geofenceAlert: StateFlow<WearGeofenceAlert?> = _geofenceAlert.asStateFlow()
+
     private var listening = false
 
     init {
         ioScope.launch { loadLocalCachedMapImage() }
+    }
+
+    fun dismissGeofenceAlert() {
+        _geofenceAlert.value = null
+    }
+
+    suspend fun sendRemoteCameraTrigger(title: String, grade: String): Boolean = withContext(Dispatchers.IO) {
+        val nClient = nodeClient ?: return@withContext false
+        val mClient = messageClient ?: return@withContext false
+        try {
+            val nodes = nClient.connectedNodes.await()
+            if (nodes.isEmpty()) return@withContext false
+            val payload = JSONObject().apply {
+                put("title", title)
+                put("grade", grade)
+            }.toString().toByteArray(Charsets.UTF_8)
+            var ok = false
+            for (n in nodes) {
+                runCatching {
+                    mClient.sendMessage(n.id, WearProtocolPaths.MSG_REMOTE_CAMERA, payload).await()
+                    ok = true
+                }
+            }
+            ok
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun startListening() {
@@ -198,9 +238,21 @@ class WearPhoneSyncClient(context: Context) :
 
     override fun onMessageReceived(messageEvent: MessageEvent) {
         try {
-            if (messageEvent.path == WearProtocolPaths.MSG_MAP_TILE_RESPONSE) {
-                val raw = messageEvent.data
-                ioScope.launch { decodeDetailTilePacket(raw) }
+            when (messageEvent.path) {
+                WearProtocolPaths.MSG_MAP_TILE_RESPONSE -> {
+                    val raw = messageEvent.data
+                    ioScope.launch { decodeDetailTilePacket(raw) }
+                }
+                WearProtocolPaths.MSG_GEOFENCE_ALERT -> {
+                    val obj = JSONObject(String(messageEvent.data, Charsets.UTF_8))
+                    _geofenceAlert.value = WearGeofenceAlert(
+                        zoneName = obj.optString("zoneName", "Zona Bahaya"),
+                        kind = obj.optString("kind", "Blasting"),
+                        isInside = obj.optBoolean("isInside", true),
+                        distanceMeters = obj.optDouble("distanceMeters", 0.0),
+                        timestampMs = obj.optLong("timestamp", System.currentTimeMillis())
+                    )
+                }
             }
         } catch (_: Throwable) {
         }

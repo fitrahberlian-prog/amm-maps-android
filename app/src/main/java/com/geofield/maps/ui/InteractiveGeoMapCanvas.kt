@@ -73,6 +73,9 @@ fun InteractiveGeoMapCanvas(
     measurePoints: List<PagePoint>,
     selectedPlacemarkId: String?,
     stakeoutTarget: com.geofield.maps.geopdf.StakeoutTarget? = null,
+    showLabels: Boolean = true,
+    trackPoints: List<com.geofield.maps.field.TrackPoint> = emptyList(),
+    hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
     cameraJump: CameraJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
     onCrosshairChanged: (PagePoint) -> Unit,
@@ -492,7 +495,7 @@ fun InteractiveGeoMapCanvas(
                     drawFallbackPin(sp, pinColor, isSelected)
                 }
 
-                if (isSelected || drawAllLabels) {
+                if (isSelected || (showLabels && drawAllLabels)) {
                     val labelY = if (sym.anchor == AvenzaAnchor.BOTTOM_CENTER) {
                         sp.y - iconSizePx - 6f
                     } else {
@@ -504,6 +507,40 @@ fun InteractiveGeoMapCanvas(
                         anchorY = labelY,
                         textPaint = labelTextPaint,
                         bgPaint = labelBgPaint
+                    )
+                }
+            }
+
+            // 5A. Draw Recorded GPS Track & Circular Geofence Hazard Zones
+            if (transform.isGeoreferenced) {
+                if (trackPoints.size >= 2) {
+                    val tPts = trackPoints.mapNotNull { tp ->
+                        transform.geoToPage(tp.latitude, tp.longitude)?.let { pageToScreen(it) }
+                    }
+                    if (tPts.size >= 2) {
+                        val tPath = Path().apply {
+                            moveTo(tPts[0].x, tPts[0].y)
+                            for (i in 1 until tPts.size) lineTo(tPts[i].x, tPts[i].y)
+                        }
+                        drawPath(tPath, Color(0xAA0C4A6E), style = Stroke(width = 9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                        drawPath(tPath, Color(0xFF38BDF8), style = Stroke(width = 5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                    }
+                }
+                for (hz in hazardZones) {
+                    val c = hz.center ?: continue
+                    if (!hz.isEnabled) continue
+                    val cPage = transform.geoToPage(c.latitude, c.longitude) ?: continue
+                    val edgeLat = c.latitude + hz.radiusMeters / 111320.0
+                    val ePage = transform.geoToPage(edgeLat, c.longitude) ?: continue
+                    val cScr = pageToScreen(cPage)
+                    val eScr = pageToScreen(ePage)
+                    val radPx = hypot((eScr.x - cScr.x).toDouble(), (eScr.y - cScr.y).toDouble()).toFloat().coerceAtLeast(10f)
+                    drawCircle(color = Color(0x33DC2626), radius = radPx, center = cScr)
+                    drawCircle(
+                        color = Color(0xFFEF4444),
+                        radius = radPx,
+                        center = cScr,
+                        style = Stroke(width = 4f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f))
                     )
                 }
             }

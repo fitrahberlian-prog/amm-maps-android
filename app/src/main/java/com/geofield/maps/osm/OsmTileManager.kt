@@ -113,7 +113,7 @@ class OsmTileManager(context: Context) {
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 8000
-                setRequestProperty("User-Agent", "AMM-Maps/3.0.0 (PT Antareja Mahada Makmur; Android)")
+                setRequestProperty("User-Agent", "AMM-Maps/5.0.0 (PT Antareja Mahada Makmur; Android)")
                 setRequestProperty("Accept", "image/png,image/jpeg,image/*")
             }
             try {
@@ -139,4 +139,73 @@ class OsmTileManager(context: Context) {
             inFlight.remove(k)
         }
     }
+
+    /**
+     * Pre-downloads tiles around a geographic bounding box (radius ~2.5 km) across zoom levels
+     * so field teams can work 100% offline inside the mining pit.
+     */
+    suspend fun downloadRegionTiles(
+        style: OsmBasemapStyle,
+        center: GeoPoint,
+        radiusDegrees: Double = 0.022,
+        minZoom: Int = 12,
+        maxZoom: Int = 16,
+        onProgress: (OfflineCacheProgress) -> Unit
+    ): Int = withContext(Dispatchers.IO) {
+        val zMin = minZoom.coerceIn(8, style.maxZoom)
+        val zMax = maxZoom.coerceIn(zMin, style.maxZoom)
+        val tasks = mutableListOf<Triple<Int, Int, Int>>()
+        for (z in zMin..zMax) {
+            val n = 1 shl z
+            val (px1, py1) = OsmProjection.latLonToWorldPixel(center.latitude + radiusDegrees, center.longitude - radiusDegrees, z.toDouble())
+            val (px2, py2) = OsmProjection.latLonToWorldPixel(center.latitude - radiusDegrees, center.longitude + radiusDegrees, z.toDouble())
+            val xStart = (minOf(px1, px2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
+            val xEnd = (maxOf(px1, px2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
+            val yStart = (minOf(py1, py2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
+            val yEnd = (maxOf(py1, py2) / OsmProjection.TILE_SIZE).toInt().coerceIn(0, n - 1)
+            for (x in xStart..xEnd) {
+                for (y in yStart..yEnd) {
+                    tasks.add(Triple(z, x, y))
+                    if (tasks.size >= 450) break
+                }
+                if (tasks.size >= 450) break
+            }
+            if (tasks.size >= 450) break
+        }
+        var done = 0
+        var downloaded = 0
+        onProgress(OfflineCacheProgress(isRunning = true, done = 0, total = tasks.size))
+        for ((z, x, y) in tasks) {
+            val f = File(diskCacheDir, "${style.id}/$z/$x/$y.png")
+            if (f.exists() && f.length() > 100) {
+                downloaded++
+            } else if (loadTile(style, z, x, y) != null) {
+                downloaded++
+            }
+            done++
+            if (done % 5 == 0 || done == tasks.size) {
+                onProgress(OfflineCacheProgress(isRunning = done < tasks.size, done = done, total = tasks.size))
+            }
+        }
+        downloaded
+    }
+
+    fun getCacheSizeBytes(): Long {
+        fun walk(f: File): Long = if (f.isDirectory) f.listFiles()?.sumOf { walk(it) } ?: 0L else f.length()
+        return runCatching { walk(diskCacheDir) }.getOrDefault(0L)
+    }
+
+    fun clearDiskCache() {
+        runCatching {
+            memoryCache.evictAll()
+            diskCacheDir.deleteRecursively()
+            diskCacheDir.mkdirs()
+        }
+    }
 }
+
+data class OfflineCacheProgress(
+    val isRunning: Boolean = false,
+    val done: Int = 0,
+    val total: Int = 0
+)

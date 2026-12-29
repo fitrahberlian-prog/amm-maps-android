@@ -445,7 +445,7 @@ fun WearSyncDialog(
 @Composable
 fun AboutAppDialog(onDismiss: () -> Unit) {
     val context = LocalContext.current
-    val appVersion = "3.0.0"
+    val appVersion = "5.0.0"
 
     fun sendFeedbackEmail() {
         val subject = "Masukan AMM Maps Android v$appVersion"

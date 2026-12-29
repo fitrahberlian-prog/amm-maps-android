@@ -19,7 +19,10 @@ import java.util.Locale
 
 enum class LocationSourceMode(val prefValue: String, val label: String) {
     PHONE_GPS("PHONE_GPS", "GPS HP (Internal)"),
-    EXTERNAL_RTK_MOCK("EXTERNAL_RTK_MOCK", "Alat Eksternal (RTK GNSS)");
+    EXTERNAL_RTK_MOCK("EXTERNAL_RTK_MOCK", "Alat Eksternal (RTK Mock)"),
+    EXTERNAL_NTRIP_BT("EXTERNAL_NTRIP_BT", "NTRIP / Bluetooth RTK Bawaan");
+
+    val isExternalRtk: Boolean get() = this == EXTERNAL_RTK_MOCK || this == EXTERNAL_NTRIP_BT
 
     companion object {
         fun fromPref(value: String?): LocationSourceMode {
@@ -43,6 +46,12 @@ data class GpsLocationState(
     val elevationSource: ElevationSource = ElevationSource.NONE,
     val accuracyMeters: Float? = null,
     val bearing: Float? = null,
+    val speedMps: Float? = null,
+    val rtkFixQuality: RtkFixQuality? = null,
+    val satelliteCount: Int? = null,
+    val hdop: Float? = null,
+    val hrmsMeters: Float? = null,
+    val vrmsMeters: Float? = null,
     val provider: String? = null,
     val timestamp: Long = 0L,
     val statusMessage: String = "GPS nonaktif"
@@ -316,6 +325,11 @@ class LocationTracker(context: Context) {
             return
         }
 
+        if (sourceMode == LocationSourceMode.EXTERNAL_NTRIP_BT) {
+            // In Built-in NTRIP/BT RTK mode, coordinates come directly from NtripGnssClient NMEA GGA/GST
+            return
+        }
+
         // Standard Phone GPS + Barometer fusion mode
         val gpsAlt = extractBestGpsAltitude(loc)
         val elev = if (gpsAlt != null) {
@@ -338,14 +352,57 @@ class LocationTracker(context: Context) {
             elevationSource = elev.source,
             accuracyMeters = acc,
             bearing = if (loc.hasBearing()) loc.bearing else null,
+            speedMps = if (loc.hasSpeed()) loc.speed else null,
             provider = loc.provider,
             timestamp = loc.time,
             statusMessage = "GPS aktif (±${loc.accuracy.toInt()} m)"
         )
     }
 
+    /**
+     * Injects a live NMEA-0183 fix received from the built-in NTRIP / Bluetooth / TCP RTK rover client.
+     */
+    fun injectExternalNmeaFix(fix: NmeaGnssFix) {
+        stopBarometer()
+        sourceMode = LocationSourceMode.EXTERNAL_NTRIP_BT
+        val acc = fix.hrmsMeters ?: when (fix.fixQuality) {
+            RtkFixQuality.RTK_FIXED -> 0.015f
+            RtkFixQuality.RTK_FLOAT -> 0.25f
+            RtkFixQuality.DGPS -> 0.8f
+            else -> 2.5f
+        }
+        val accLabel = if (acc < 1.0f) {
+            String.format(Locale.US, "±%.1f cm", acc * 100f)
+        } else {
+            String.format(Locale.US, "±%.1f m", acc)
+        }
+        _state.value = GpsLocationState(
+            isTracking = true,
+            locationSourceMode = LocationSourceMode.EXTERNAL_NTRIP_BT,
+            isMockLocation = true,
+            latitude = fix.latitude,
+            longitude = fix.longitude,
+            altitude = fix.altitudeMeters,
+            rawGpsAltitude = fix.altitudeMeters,
+            pressureHpa = null,
+            hasBarometer = false,
+            elevationSource = if (fix.altitudeMeters != null) ElevationSource.EXTERNAL_RTK else ElevationSource.NONE,
+            accuracyMeters = acc,
+            bearing = fix.bearingDeg,
+            speedMps = fix.speedMps,
+            rtkFixQuality = fix.fixQuality,
+            satelliteCount = fix.satellites,
+            hdop = fix.hdop,
+            hrmsMeters = fix.hrmsMeters,
+            vrmsMeters = fix.vrmsMeters,
+            provider = "NTRIP/BT RTK",
+            timestamp = fix.timestampMs,
+            statusMessage = "${fix.fixQuality.shortBadge} ($accLabel • ${fix.satellites} sat)"
+        )
+    }
+
     private fun applyElevationReading(reading: ElevationReading) {
-        if (sourceMode == LocationSourceMode.EXTERNAL_RTK_MOCK) return
+        if (sourceMode.isExternalRtk) return
         _state.value = _state.value.copy(
             altitude = reading.elevationMeters,
             rawGpsAltitude = reading.rawGpsAltitudeMeters,

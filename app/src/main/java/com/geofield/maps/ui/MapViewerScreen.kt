@@ -124,6 +124,7 @@ fun MapViewerScreen(
     var showLocationSourceDialog by remember { mutableStateOf(false) }
     var showNtripDialog by remember { mutableStateOf(false) }
     var showGeofenceDialog by remember { mutableStateOf(false) }
+    var showArStakeoutDialog by remember { mutableStateOf(false) }
     var dismissedCompassAlert by remember { mutableStateOf(false) }
     var showCalibrationCoordDialogForPoint by remember { mutableIntStateOf(0) }
     var zoomCommand by remember { mutableStateOf(0 to 1f) }
@@ -374,6 +375,13 @@ fun MapViewerScreen(
                                 onClick = {
                                     showMenu = false
                                     showNtripDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("AR Stakeout") },
+                                onClick = {
+                                    showMenu = false
+                                    showArStakeoutDialog = true
                                 }
                             )
                             DropdownMenuItem(
@@ -1019,6 +1027,19 @@ fun MapViewerScreen(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                         )
                                     }
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xEE0284C7),
+                                        modifier = Modifier.clickable { showArStakeoutDialog = true }
+                                    ) {
+                                        Text(
+                                            text = "📷 AR",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                        )
+                                    }
                                 }
                             }
                             StakeoutHudCard(
@@ -1492,6 +1513,20 @@ fun MapViewerScreen(
             onToggleZone = { viewModel.toggleHazardZone(it) },
             onDeleteZone = { viewModel.deleteHazardZone(it) },
             onDismiss = { showGeofenceDialog = false }
+        )
+    }
+
+    if (showArStakeoutDialog) {
+        ArStakeoutFullScreenDialog(
+            gpsState = gpsState,
+            fallbackCenterGeo = crosshairGeo,
+            stakeoutTarget = state.stakeoutTarget,
+            placemarks = visiblePlacemarks,
+            stakeoutQueueSize = state.stakeoutQueue.size,
+            stakeoutQueueIndex = state.stakeoutQueueIndex,
+            onAdvanceStakeoutQueue = { viewModel.advanceStakeoutQueue(markCurrentDone = true) },
+            onRequestGps = onRequestGpsClick,
+            onDismiss = { showArStakeoutDialog = false }
         )
     }
 

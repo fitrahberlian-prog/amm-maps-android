@@ -1546,16 +1546,21 @@ fun LayersAndPointsSheet(
     onSelectPlacemark: (UserPlacemark) -> Unit,
     onEditPlacemark: (UserPlacemark) -> Unit,
     onDeletePlacemark: (UserPlacemark) -> Unit,
+    onStartMultiStakeout: (List<UserPlacemark>) -> Unit = {},
+    completedStakeoutLabels: Set<String> = emptySet(),
     onDismiss: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
+    var selectedGradeFilter by remember { mutableStateOf<String?>(null) }
+    var selectedMethodFilter by remember { mutableStateOf<String?>(null) }
+    var todayOnly by remember { mutableStateOf(false) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 340.dp, max = 580.dp)
+                .heightIn(min = 380.dp, max = 620.dp)
                 .padding(bottom = 16.dp)
         ) {
             // Global Map Labels toggle (moved from 3-dot menu for cleaner toolbar)
@@ -1589,12 +1594,65 @@ fun LayersAndPointsSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text("Tampilkan titik buatan sendiri", style = MaterialTheme.typography.bodyMedium)
                     Switch(checked = showUserPlacemarks, onCheckedChange = onToggleUserPlacemarks)
+                }
+
+                // Grade summary count bar
+                val sap1Count = remember(placemarks) { placemarks.count { it.oreGrade.equals("SAP 1", true) } }
+                val sap2Count = remember(placemarks) { placemarks.count { it.oreGrade.equals("SAP 2", true) } }
+                val sap3Count = remember(placemarks) { placemarks.count { it.oreGrade.equals("SAP 3", true) } }
+                val lgCount = remember(placemarks) { placemarks.count { it.oreGrade.contains("Low", true) } }
+                if (sap1Count + sap2Count + sap3Count + lgCount > 0) {
+                    Text(
+                        text = "Ringkasan Grade: SAP 1 ($sap1Count) • SAP 2 ($sap2Count) • SAP 3 ($sap3Count) • Low Grade ($lgCount)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                    )
+                }
+
+                // Smart Filter Chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedGradeFilter == null && selectedMethodFilter == null && !todayOnly,
+                        onClick = {
+                            selectedGradeFilter = null
+                            selectedMethodFilter = null
+                            todayOnly = false
+                        },
+                        label = { Text("Semua") }
+                    )
+                    listOf("SAP 1", "SAP 2", "SAP 3", "Low Grade").forEach { g ->
+                        FilterChip(
+                            selected = selectedGradeFilter == g,
+                            onClick = { selectedGradeFilter = if (selectedGradeFilter == g) null else g },
+                            label = { Text(g) }
+                        )
+                    }
+                    listOf("Selective", "Non Selective").forEach { m ->
+                        FilterChip(
+                            selected = selectedMethodFilter == m,
+                            onClick = { selectedMethodFilter = if (selectedMethodFilter == m) null else m },
+                            label = { Text(m) }
+                        )
+                    }
+                    FilterChip(
+                        selected = todayOnly,
+                        onClick = { todayOnly = !todayOnly },
+                        label = { Text("Hari Ini") }
+                    )
                 }
 
                 OutlinedTextField(
@@ -1608,21 +1666,47 @@ fun LayersAndPointsSheet(
                         .padding(horizontal = 16.dp)
                 )
 
-                Spacer(Modifier.height(8.dp))
-
-                val filtered = remember(placemarks, searchQuery) {
+                val filtered = remember(placemarks, searchQuery, selectedGradeFilter, selectedMethodFilter, todayOnly) {
                     val q = searchQuery.trim().lowercase()
-                    if (q.isEmpty()) placemarks
-                    else placemarks.filter {
-                        it.title.lowercase().contains(q) ||
-                            it.description.lowercase().contains(q) ||
-                            it.oreGrade.lowercase().contains(q) ||
-                            it.miningMethod.lowercase().contains(q) ||
-                            it.assayValue.lowercase().contains(q) ||
-                            it.category.lowercase().contains(q) ||
-                            it.folderPath.lowercase().contains(q) ||
-                            AvenzaSymbolCatalog.byId(it.symbolId).displayName.lowercase().contains(q)
+                    val startOfToday = java.util.Calendar.getInstance().apply {
+                        set(java.util.Calendar.HOUR_OF_DAY, 0)
+                        set(java.util.Calendar.MINUTE, 0)
+                        set(java.util.Calendar.SECOND, 0)
+                        set(java.util.Calendar.MILLISECOND, 0)
+                    }.timeInMillis
+                    placemarks.filter { pm ->
+                        val matchesQuery = q.isEmpty() ||
+                            pm.title.lowercase().contains(q) ||
+                            pm.description.lowercase().contains(q) ||
+                            pm.oreGrade.lowercase().contains(q) ||
+                            pm.miningMethod.lowercase().contains(q) ||
+                            pm.assayValue.lowercase().contains(q) ||
+                            pm.category.lowercase().contains(q) ||
+                            pm.folderPath.lowercase().contains(q) ||
+                            AvenzaSymbolCatalog.byId(pm.symbolId).displayName.lowercase().contains(q)
+                        val matchesGrade = selectedGradeFilter == null || pm.oreGrade.equals(selectedGradeFilter, ignoreCase = true)
+                        val matchesMethod = selectedMethodFilter == null || pm.miningMethod.equals(selectedMethodFilter, ignoreCase = true)
+                        val matchesToday = !todayOnly || pm.createdAt >= startOfToday
+                        matchesQuery && matchesGrade && matchesMethod && matchesToday
                     }
+                }
+
+                if (filtered.size >= 2) {
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onStartMultiStakeout(filtered)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.MyLocation, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Mulai Multi-Stakeout Berurutan (${filtered.size} patok)")
+                    }
+                } else {
+                    Spacer(Modifier.height(6.dp))
                 }
 
                 if (filtered.isEmpty()) {
@@ -1633,7 +1717,7 @@ fun LayersAndPointsSheet(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (placemarks.isEmpty()) "Belum ada titik. Tekan \"Tambah Titik\" atau impor KMZ." else "Titik tidak ditemukan.",
+                            text = if (placemarks.isEmpty()) "Belum ada titik. Tekan \"Tambah Titik\" atau impor KMZ/CSV." else "Titik tidak ditemukan.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -1641,6 +1725,7 @@ fun LayersAndPointsSheet(
                     LazyColumn(modifier = Modifier.weight(1f)) {
                         items(filtered, key = { it.id }) { pm ->
                             val miningInfo = pm.miningSummary()
+                            val isStakedDone = pm.title in completedStakeoutLabels
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1654,7 +1739,12 @@ fun LayersAndPointsSheet(
                                 AvenzaSymbolIcon(symbolId = pm.symbolId, size = 28.dp)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(pm.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(pm.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (isStakedDone) {
+                                            Text("✓", color = Color(0xFF16A34A), fontWeight = FontWeight.ExtraBold)
+                                        }
+                                    }
                                     if (miningInfo.isNotBlank()) {
                                         Text(
                                             text = miningInfo,
@@ -1717,7 +1807,7 @@ fun LayersAndPointsSheet(
                     ) {
                         Icon(Icons.Default.Add, null)
                         Spacer(Modifier.width(6.dp))
-                        Text("Impor File KML / KMZ / DXF")
+                        Text("Impor File KML / KMZ / DXF / CSV")
                     }
                 }
 

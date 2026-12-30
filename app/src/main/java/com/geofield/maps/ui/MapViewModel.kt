@@ -126,7 +126,16 @@ data class MapUiState(
     val ntripStatus: com.geofield.maps.location.NtripClientStatus = com.geofield.maps.location.NtripClientStatus(),
     val rtkVoiceEnabled: Boolean = true,
     val stakeoutVoiceEnabled: Boolean = true,
-    val showBullseyeMode: Boolean = false
+    val showBullseyeMode: Boolean = false,
+
+    // v5.3.0 Field Upgrades
+    val isTouchLocked: Boolean = false,
+    val showBingSatelliteUnderlay: Boolean = false,
+    val pdfOpacity: Float = 1.0f,
+    val outOfBoundsGpsBanner: Boolean = false,
+    val stakeoutQueue: List<com.geofield.maps.geopdf.StakeoutTarget> = emptyList(),
+    val stakeoutQueueIndex: Int = 0,
+    val completedStakeoutLabels: Set<String> = emptySet()
 ) {
     fun visiblePlacemarks(): List<UserPlacemark> {
         val visibleLayerIds = kmlLayers.filter { it.isVisible }.map { it.id }.toSet()
@@ -318,10 +327,20 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        // 3) Live GPS Stakeout guidance + Hyper Island + Instant Unsafe Radius evaluation
+        // 3) Live GPS Stakeout guidance + Auto-Next Multi-Point Stakeout + Background Foreground Service + Hyper Island + Instant Unsafe Radius evaluation
         viewModelScope.launch {
+            var arrivedSinceMs = 0L
             gpsState.collect { gps ->
                 val state = _uiState.value
+                val activeMap = state.activeMap
+                if (gps.hasFix && activeMap != null && !activeMap.isOsmMap && activeMap.transform.isGeoreferenced) {
+                    val pt = activeMap.transform.geoToPage(gps.latitude!!, gps.longitude!!)
+                    val outside = pt == null || !activeMap.transform.viewportRect.contains(pt, 0.08)
+                    if (!outside && state.outOfBoundsGpsBanner) {
+                        _uiState.update { it.copy(outOfBoundsGpsBanner = false) }
+                    }
+                }
+
                 if (state.stakeoutTarget != null && gps.hasFix) {
                     stakeoutVoiceCoach.updateGuidance(
                         enabled = state.stakeoutVoiceEnabled,
@@ -329,26 +348,94 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                         gps = gps,
                         headingDeg = compassState.value.azimuthDeg
                     )
+                    val userGeo = GeoPoint(gps.latitude!!, gps.longitude!!, gps.altitude)
+                    val dist = com.geofield.maps.geopdf.GeoMath.distanceMeters(userGeo, state.stakeoutTarget.geoPoint)
+                    val brg = com.geofield.maps.geopdf.GeoMath.bearingDegrees(userGeo, state.stakeoutTarget.geoPoint)
+                    val distStr = if (dist < 1.0) String.format(java.util.Locale.US, "%.0f cm", dist * 100.0)
+                    else com.geofield.maps.geopdf.GeoMath.formatDistance(dist)
+
+                    // Multi-Point Auto-Next when within <= 20 cm for 2 seconds
+                    if (state.stakeoutQueue.size > 1 && dist <= 0.20) {
+                        val nowMs = System.currentTimeMillis()
+                        if (arrivedSinceMs == 0L) arrivedSinceMs = nowMs
+                        else if (nowMs - arrivedSinceMs >= 2000L) {
+                            arrivedSinceMs = 0L
+                            advanceStakeoutQueue(markCurrentDone = true)
+                        }
+                    } else {
+                        arrivedSinceMs = 0L
+                    }
+
                     val now = System.currentTimeMillis()
                     if (now - lastStakeoutIslandPushMs >= 1500L) {
                         lastStakeoutIslandPushMs = now
-                        val userGeo = GeoPoint(gps.latitude!!, gps.longitude!!, gps.altitude)
-                        val dist = com.geofield.maps.geopdf.GeoMath.distanceMeters(userGeo, state.stakeoutTarget.geoPoint)
-                        val brg = com.geofield.maps.geopdf.GeoMath.bearingDegrees(userGeo, state.stakeoutTarget.geoPoint)
-                        val distStr = if (dist < 1.0) String.format(java.util.Locale.US, "%.0f cm", dist * 100.0)
-                        else com.geofield.maps.geopdf.GeoMath.formatDistance(dist)
+                        val queuePrefix = if (state.stakeoutQueue.size > 1) {
+                            "[${state.stakeoutQueueIndex + 1}/${state.stakeoutQueue.size}] "
+                        } else ""
                         liveIslandManager.updateStakeoutIsland(
-                            targetLabel = state.stakeoutTarget.label,
+                            targetLabel = "$queuePrefix${state.stakeoutTarget.label}",
                             distanceLabel = distStr,
                             directionSummary = String.format(java.util.Locale.US, "Az %.0f° (%s)", brg, com.geofield.maps.geopdf.GeoMath.cardinalDirection(brg)),
                             arrived = dist <= 1.5
                         )
+                        syncBackgroundForegroundService()
                     }
                 } else {
+                    arrivedSinceMs = 0L
                     liveIslandManager.clearStakeoutIsland()
                 }
 
                 reEvaluateHazardZonesNow(gps)
+            }
+        }
+    }
+
+    private fun syncBackgroundForegroundService() {
+        val st = _uiState.value
+        val app = getApplication<Application>()
+        val alert = st.geofenceAlert
+        val hasEnabledZones = st.hazardZones.any { it.isEnabled }
+        val target = st.stakeoutTarget
+
+        when {
+            alert != null && alert.isInside && hasEnabledZones -> {
+                com.geofield.maps.field.FieldAlertForegroundService.startOrUpdate(
+                    context = app,
+                    title = "ZONA TIDAK AMAN!",
+                    body = "Anda berada di ${alert.zoneName} — segera menjauh!",
+                    chip = "BAHAYA",
+                    urgent = true
+                )
+            }
+            target != null -> {
+                val gps = gpsState.value
+                val distStr = if (gps.hasFix) {
+                    val d = com.geofield.maps.geopdf.GeoMath.distanceMeters(
+                        GeoPoint(gps.latitude!!, gps.longitude!!, gps.altitude),
+                        target.geoPoint
+                    )
+                    if (d < 1.0) String.format(java.util.Locale.US, "%.0f cm", d * 100.0)
+                    else com.geofield.maps.geopdf.GeoMath.formatDistance(d)
+                } else "Cari GPS"
+                com.geofield.maps.field.FieldAlertForegroundService.startOrUpdate(
+                    context = app,
+                    title = "STAKEOUT • $distStr",
+                    body = target.label,
+                    chip = distStr,
+                    urgent = false
+                )
+            }
+            hasEnabledZones -> {
+                com.geofield.maps.field.FieldAlertForegroundService.startOrUpdate(
+                    context = app,
+                    title = "Pemantauan Radius Tidak Aman",
+                    body = "${st.hazardZones.count { it.isEnabled }} zona dipantau di background",
+                    chip = "PANTAU",
+                    urgent = false
+                )
+            }
+            else -> {
+                com.geofield.maps.field.FieldAlertForegroundService.stop(app)
             }
         }
     }
@@ -384,6 +471,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 }
+                syncBackgroundForegroundService()
             }
             if (alert != null) {
                 liveIslandManager.showUnsafeRadiusIsland(
@@ -418,6 +506,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
             stakeoutVoiceCoach.stopAllAlerts()
             liveIslandManager.clearUnsafeRadiusIsland()
+            syncBackgroundForegroundService()
             if (hadAlert) {
                 viewModelScope.launch {
                     wearSyncManager.sendGeofenceAlertToWatch(
@@ -738,6 +827,21 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importKmlOrKmz(uri: Uri) {
         val map = _uiState.value.activeMap ?: return
+        val resolver = getApplication<Application>().contentResolver
+        val uriLower = uri.toString().lowercase()
+        val mime = resolver.getType(uri)?.lowercase().orEmpty()
+        var displayNameLower = ""
+        runCatching {
+            resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) displayNameLower = c.getString(0)?.lowercase().orEmpty()
+            }
+        }
+        if (displayNameLower.endsWith(".csv") || displayNameLower.endsWith(".txt") ||
+            uriLower.endsWith(".csv") || mime.contains("csv") || mime == "text/comma-separated-values"
+        ) {
+            importCsvPoints(uri)
+            return
+        }
         val utmPref = _uiState.value.selectedUtmZone
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, busyMessage = "Membaca file KML/KMZ/DXF...") }
@@ -1232,19 +1336,80 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Stakeout / Cari Koordinat (XY) ---
 
-    fun startStakeout(target: com.geofield.maps.geopdf.StakeoutTarget) {
+    fun startStakeout(target: com.geofield.maps.geopdf.StakeoutTarget, preserveQueue: Boolean = false) {
         compassTracker.start()
+        locationTracker.startTracking()
         _uiState.update {
             it.copy(
                 stakeoutTarget = target,
+                stakeoutQueue = if (preserveQueue) it.stakeoutQueue else emptyList(),
+                stakeoutQueueIndex = if (preserveQueue) it.stakeoutQueueIndex else 0,
                 toolMode = MapToolMode.NORMAL,
                 selectedPlacemark = null,
                 selectedKmlFeature = null
             )
         }
         focusStakeoutTarget(silentIfOutside = false)
+        syncBackgroundForegroundService()
         syncActiveMapToWatch()
         emitToast("Stakeout aktif: ${target.label}")
+    }
+
+    fun startMultiPointStakeout(placemarks: List<UserPlacemark>) {
+        if (placemarks.isEmpty()) {
+            emitToast("Pilih minimal 1 titik untuk Multi-Stakeout")
+            return
+        }
+        val zone = _uiState.value.selectedUtmZone
+        val queue = placemarks.map { pm ->
+            val geo = GeoPoint(pm.latitude, pm.longitude, pm.altitude)
+            com.geofield.maps.geopdf.StakeoutTarget(
+                label = pm.title,
+                geoPoint = geo,
+                inputSummary = com.geofield.maps.geopdf.GeoMath.formatCoordinate(geo, CoordFormat.UTM, zone),
+                utmZone = zone
+            )
+        }
+        _uiState.update {
+            it.copy(
+                stakeoutQueue = queue,
+                stakeoutQueueIndex = 0,
+                completedStakeoutLabels = emptySet()
+            )
+        }
+        startStakeout(queue.first(), preserveQueue = true)
+        emitToast("Multi-Stakeout dimulai: ${queue.size} patok berurutan")
+    }
+
+    fun advanceStakeoutQueue(markCurrentDone: Boolean = true) {
+        val state = _uiState.value
+        val cur = state.stakeoutTarget
+        val updatedDone = if (markCurrentDone && cur != null) state.completedStakeoutLabels + cur.label else state.completedStakeoutLabels
+        val nextIdx = state.stakeoutQueueIndex + 1
+        if (nextIdx < state.stakeoutQueue.size) {
+            val nextTarget = state.stakeoutQueue[nextIdx]
+            _uiState.update {
+                it.copy(
+                    stakeoutQueueIndex = nextIdx,
+                    completedStakeoutLabels = updatedDone
+                )
+            }
+            startStakeout(nextTarget, preserveQueue = true)
+            emitToast("Patok ${nextIdx + 1}/${state.stakeoutQueue.size}: ${nextTarget.label}")
+        } else {
+            _uiState.update {
+                it.copy(
+                    stakeoutTarget = null,
+                    stakeoutQueue = emptyList(),
+                    stakeoutQueueIndex = 0,
+                    completedStakeoutLabels = updatedDone
+                )
+            }
+            liveIslandManager.clearStakeoutIsland()
+            syncBackgroundForegroundService()
+            syncActiveMapToWatch()
+            emitToast("Semua ${state.stakeoutQueue.size} patok selesai di-stakeout!")
+        }
     }
 
     fun startStakeoutToPlacemark(pm: UserPlacemark) {
@@ -1305,8 +1470,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearStakeout() {
-        _uiState.update { it.copy(stakeoutTarget = null) }
+        _uiState.update { it.copy(stakeoutTarget = null, stakeoutQueue = emptyList(), stakeoutQueueIndex = 0) }
         liveIslandManager.clearStakeoutIsland()
+        syncBackgroundForegroundService()
         syncActiveMapToWatch()
         emitToast("Stakeout selesai")
     }
@@ -1326,7 +1492,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (map.isOsmMap) {
-            // Pertahankan skala zoom saat ini (jangan zoom out saat klik lokasi GPS)
+            _uiState.update { it.copy(outOfBoundsGpsBanner = false) }
             jumpOsmTo(GeoPoint(gps.latitude!!, gps.longitude!!), zoom = null)
             return
         }
@@ -1336,10 +1502,101 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         }
         val pt = map.transform.geoToPage(gps.latitude!!, gps.longitude!!)
         if (pt == null || !map.transform.viewportRect.contains(pt, 0.05)) {
-            emitToast("Lokasi GPS Anda berada di luar area peta ini")
+            _uiState.update { it.copy(outOfBoundsGpsBanner = true) }
+            emitToast("Peta di luar lokasi GPS")
         } else {
-            // Pertahankan skala zoom saat ini (jangan zoom out saat klik lokasi GPS)
+            _uiState.update { it.copy(outOfBoundsGpsBanner = false) }
             jumpCameraTo(pt, zoom = null)
+        }
+    }
+
+    fun dismissOutOfBoundsBanner() {
+        _uiState.update { it.copy(outOfBoundsGpsBanner = false) }
+    }
+
+    fun toggleTouchLock() {
+        val next = !_uiState.value.isTouchLocked
+        _uiState.update { it.copy(isTouchLocked = next) }
+        emitToast(if (next) "Layar peta dikunci (Mode Hujan/Sarung Tangan)" else "Kunci layar dibuka")
+    }
+
+    fun toggleBingSatelliteUnderlay() {
+        val next = !_uiState.value.showBingSatelliteUnderlay
+        _uiState.update {
+            it.copy(
+                showBingSatelliteUnderlay = next,
+                pdfOpacity = if (next && it.pdfOpacity > 0.92f) 0.72f else if (!next) 1.0f else it.pdfOpacity
+            )
+        }
+        emitToast(if (next) "Underlay Satelit Bing aktif" else "Underlay Satelit Bing dimatikan")
+    }
+
+    fun setPdfOpacity(opacity: Float) {
+        _uiState.update { it.copy(pdfOpacity = opacity.coerceIn(0f, 1f)) }
+    }
+
+    fun importCsvPoints(uri: Uri) {
+        val map = _uiState.value.activeMap ?: return
+        val zone = _uiState.value.selectedUtmZone
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, busyMessage = "Membaca file CSV / Excel...") }
+            try {
+                val rawText = getApplication<Application>().contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: throw IllegalStateException("File tidak bisa dibaca")
+                val parsed = com.geofield.maps.field.CsvExcelPointCodec.parseCsvText(
+                    rawText = rawText,
+                    mapId = map.id,
+                    transform = map.transform,
+                    selectedUtmZone = zone
+                )
+                if (parsed.placemarks.isEmpty()) {
+                    _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                    emitToast("Tidak ada koordinat valid ditemukan pada file CSV")
+                    return@launch
+                }
+                parsed.placemarks.forEach { repository.savePlacemark(it) }
+                val updated = repository.getPlacemarks(map.id)
+                _uiState.update { it.copy(placemarks = updated, isBusy = false, busyMessage = null) }
+                syncActiveMapToWatch()
+                emitToast("${parsed.placemarks.size} titik CSV dimuat (${parsed.detectedMode})")
+                val first = parsed.placemarks.first()
+                if (map.isOsmMap) {
+                    jumpOsmTo(GeoPoint(first.latitude, first.longitude), 15.5)
+                } else if (map.transform.isGeoreferenced) {
+                    val pt = map.transform.geoToPage(first.latitude, first.longitude)
+                    if (pt != null && map.transform.viewportRect.contains(pt, 0.15)) jumpCameraTo(pt, 2.5f)
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                emitToast("Gagal impor CSV: ${e.message ?: "format tidak didukung"}")
+            }
+        }
+    }
+
+    fun exportPlacemarksCsv(destination: ExportDestination = ExportDestination.OTHER_PLATFORMS) {
+        val map = _uiState.value.activeMap ?: return
+        val visiblePts = _uiState.value.visiblePlacemarks()
+        if (visiblePts.isEmpty()) {
+            emitToast("Belum ada titik aktif untuk diekspor ke CSV")
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, busyMessage = "Mengekspor CSV (Excel)...") }
+            try {
+                val safeName = map.name.replace(Regex("[^A-Za-z0-9_\\-]"), "_").take(36)
+                val outDir = File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }
+                val outFile = File(outDir, "${safeName}_AMM_Points.csv")
+                com.geofield.maps.field.CsvExcelPointCodec.exportToCsvFile(
+                    outFile = outFile,
+                    placemarks = visiblePts,
+                    selectedUtmZone = _uiState.value.selectedUtmZone
+                )
+                _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                _events.tryEmit(UiEvent.ShareFile(outFile, "text/csv", destination))
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                emitToast("Gagal ekspor CSV: ${e.message}")
+            }
         }
     }
 
@@ -1583,6 +1840,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         ntripClient.disconnect()
         stakeoutVoiceCoach.shutdown()
         liveIslandManager.clearAll()
+        com.geofield.maps.field.FieldAlertForegroundService.stop(getApplication())
         tileRenderJob?.cancel()
         tileSession?.close()
         tileSession = null

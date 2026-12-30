@@ -55,6 +55,7 @@ import com.geofield.maps.kml.AvenzaSymbolCatalog
 import com.geofield.maps.kml.KmlFeature
 import com.geofield.maps.kml.KmlGeometry
 import com.geofield.maps.location.GpsLocationState
+import kotlinx.coroutines.launch
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -80,6 +81,9 @@ fun InteractiveGeoMapCanvas(
     stakeoutTarget: com.geofield.maps.geopdf.StakeoutTarget? = null,
     showLabels: Boolean = true,
     hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
+    showBingSatelliteUnderlay: Boolean = false,
+    pdfOpacity: Float = 1f,
+    isTouchLocked: Boolean = false,
     cameraJump: CameraJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
     onCrosshairChanged: (PagePoint) -> Unit,
@@ -94,6 +98,9 @@ fun InteractiveGeoMapCanvas(
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val bingTileManager = remember { com.geofield.maps.osm.OsmTileManager(context) }
+    var bingTileTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     var draggingPlacemark by remember { mutableStateOf<UserPlacemark?>(null) }
     var dragScreenPos by remember { mutableStateOf<Offset?>(null) }
     val baseImageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
@@ -124,6 +131,19 @@ fun InteractiveGeoMapCanvas(
         val left = (cw - drawW) / 2f
         val top = (ch - drawH) / 2f
         return floatArrayOf(left, top, drawW, drawH)
+    }
+
+    fun clampPan(rawPan: Offset, targetZoom: Float): Offset {
+        if (!rawPan.x.isFinite() || !rawPan.y.isFinite() || !targetZoom.isFinite()) return Offset.Zero
+        val (_, _, baseW, baseH) = computeBaseRect()
+        val cw = canvasSize.width.toFloat().coerceAtLeast(1f)
+        val ch = canvasSize.height.toFloat().coerceAtLeast(1f)
+        val maxPanX = (baseW * targetZoom * 0.55f + cw * 0.15f).coerceAtLeast(cw * 0.25f)
+        val maxPanY = (baseH * targetZoom * 0.55f + ch * 0.15f).coerceAtLeast(ch * 0.25f)
+        return Offset(
+            x = rawPan.x.coerceIn(-maxPanX, maxPanX),
+            y = rawPan.y.coerceIn(-maxPanY, maxPanY)
+        )
     }
 
     fun pageToScreen(pt: PagePoint): Offset {
@@ -191,9 +211,12 @@ fun InteractiveGeoMapCanvas(
             val targetUnscaledX = baseL + cameraJump.targetPagePoint.x.toFloat() * baseW
             val targetUnscaledY = baseT + cameraJump.targetPagePoint.y.toFloat() * baseH
             zoom = newZoom
-            pan = Offset(
-                x = -(targetUnscaledX - cx) * newZoom,
-                y = -(targetUnscaledY - cy) * newZoom
+            pan = clampPan(
+                Offset(
+                    x = -(targetUnscaledX - cx) * newZoom,
+                    y = -(targetUnscaledY - cy) * newZoom
+                ),
+                newZoom
             )
             notifyViewportAndCrosshair()
         }
@@ -210,7 +233,7 @@ fun InteractiveGeoMapCanvas(
                 val newZoom = (oldZoom * factor).coerceIn(0.85f, 25f)
                 val ratio = newZoom / oldZoom
                 zoom = newZoom
-                pan = Offset(pan.x * ratio, pan.y * ratio)
+                pan = clampPan(Offset(pan.x * ratio, pan.y * ratio), newZoom)
             }
             notifyViewportAndCrosshair()
         }
@@ -220,6 +243,7 @@ fun InteractiveGeoMapCanvas(
     val currentKmlLayers by rememberUpdatedState(kmlLayers)
     val currentTransform by rememberUpdatedState(transform)
     val currentToolMode by rememberUpdatedState(toolMode)
+    val currentLocked by rememberUpdatedState(isTouchLocked)
 
     val labelTextPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -253,7 +277,7 @@ fun InteractiveGeoMapCanvas(
             .pointerInput(bitmap) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    if (currentToolMode != MapToolMode.NORMAL) return@awaitEachGesture
+                    if (currentLocked || currentToolMode != MapToolMode.NORMAL) return@awaitEachGesture
                     val startPos = down.position
                     val downId = down.id
 
@@ -337,9 +361,11 @@ fun InteractiveGeoMapCanvas(
             }
             .pointerInput(bitmap) {
                 detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
-                    if (draggingPlacemark != null) return@detectTransformGestures
+                    if (currentLocked || draggingPlacemark != null) return@detectTransformGestures
+                    if (!gestureZoom.isFinite() || gestureZoom <= 0.1f || !centroid.x.isFinite() || !centroid.y.isFinite()) return@detectTransformGestures
                     val oldZoom = zoom
-                    val newZoom = (oldZoom * gestureZoom).coerceIn(0.85f, 25f)
+                    val safeZoom = gestureZoom.coerceIn(0.6f, 1.8f)
+                    val newZoom = (oldZoom * safeZoom).coerceIn(0.85f, 25f)
                     val ratio = newZoom / oldZoom
                     val cx = canvasSize.width / 2f
                     val cy = canvasSize.height / 2f
@@ -347,13 +373,14 @@ fun InteractiveGeoMapCanvas(
                     val newPanX = (pan.x - focalFromCenter.x) * ratio + focalFromCenter.x + gesturePan.x
                     val newPanY = (pan.y - focalFromCenter.y) * ratio + focalFromCenter.y + gesturePan.y
                     zoom = newZoom
-                    pan = Offset(newPanX, newPanY)
+                    pan = clampPan(Offset(newPanX, newPanY), newZoom)
                     notifyViewportAndCrosshair()
                 }
             }
             .pointerInput(bitmap) {
                 detectTapGestures(
                     onDoubleTap = { tapPos ->
+                        if (currentLocked) return@detectTapGestures
                         val oldZoom = zoom
                         val newZoom = if (oldZoom < 6f) (oldZoom * 2.4f).coerceAtMost(20f) else 1f
                         if (newZoom == 1f) {
@@ -365,14 +392,18 @@ fun InteractiveGeoMapCanvas(
                             val cy = canvasSize.height / 2f
                             val focal = Offset(tapPos.x - cx, tapPos.y - cy)
                             zoom = newZoom
-                            pan = Offset(
-                                (pan.x - focal.x) * ratio + focal.x,
-                                (pan.y - focal.y) * ratio + focal.y
+                            pan = clampPan(
+                                Offset(
+                                    (pan.x - focal.x) * ratio + focal.x,
+                                    (pan.y - focal.y) * ratio + focal.y
+                                ),
+                                newZoom
                             )
                         }
                         notifyViewportAndCrosshair()
                     },
                     onTap = { tapPos ->
+                        if (currentLocked) return@detectTapGestures
                         if (currentToolMode == MapToolMode.MEASURE_DISTANCE) {
                             onMeasureTapPagePoint(screenToPage(tapPos))
                             return@detectTapGestures
@@ -417,24 +448,82 @@ fun InteractiveGeoMapCanvas(
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
+            val _bingTick = bingTileTick
             val (baseL, baseT, baseW, baseH) = computeBaseRect()
             val cx = size.width / 2f
             val cy = size.height / 2f
+
+            // 0. Optional Bing Aerial Satellite Underlay (georeferenced behind GeoPDF!)
+            if (showBingSatelliteUnderlay && transform.isGeoreferenced && size.width > 0f && size.height > 0f) {
+                val pCenter = screenToPage(Offset(cx, cy))
+                val pLeft = screenToPage(Offset(0f, cy))
+                val pRight = screenToPage(Offset(size.width, cy))
+                val gCenter = transform.pageToGeo(pCenter.x, pCenter.y)
+                val gLeft = transform.pageToGeo(pLeft.x, pLeft.y)
+                val gRight = transform.pageToGeo(pRight.x, pRight.y)
+                if (gCenter != null && gLeft != null && gRight != null) {
+                    val mpp = (GeoMath.distanceMeters(gLeft, gRight) / size.width.toDouble()).coerceAtLeast(0.15)
+                    val cosLat = kotlin.math.cos(Math.toRadians(gCenter.latitude)).coerceAtLeast(0.1)
+                    val estZ = (kotlin.math.ln(156543.03392 * cosLat / mpp) / kotlin.math.ln(2.0)).toInt().coerceIn(5, 18)
+                    val maxIdx = 1 shl estZ
+                    val tlGeo = transform.pageToGeo(screenToPage(Offset(0f, 0f)).x, screenToPage(Offset(0f, 0f)).y)
+                    val brGeo = transform.pageToGeo(screenToPage(Offset(size.width, size.height)).x, screenToPage(Offset(size.width, size.height)).y)
+                    if (tlGeo != null && brGeo != null) {
+                        val (wx1, wy1) = com.geofield.maps.osm.OsmProjection.latLonToWorldPixel(maxOf(tlGeo.latitude, brGeo.latitude), minOf(tlGeo.longitude, brGeo.longitude), estZ.toDouble())
+                        val (wx2, wy2) = com.geofield.maps.osm.OsmProjection.latLonToWorldPixel(minOf(tlGeo.latitude, brGeo.latitude), maxOf(tlGeo.longitude, brGeo.longitude), estZ.toDouble())
+                        val txMin = kotlin.math.floor(wx1 / 256.0).toInt().coerceIn(0, maxIdx - 1)
+                        val txMax = kotlin.math.ceil(wx2 / 256.0).toInt().coerceIn(txMin, (txMin + 8).coerceAtMost(maxIdx - 1))
+                        val tyMin = kotlin.math.floor(wy1 / 256.0).toInt().coerceIn(0, maxIdx - 1)
+                        val tyMax = kotlin.math.ceil(wy2 / 256.0).toInt().coerceIn(tyMin, (tyMin + 8).coerceAtMost(maxIdx - 1))
+                        for (ty in tyMin..tyMax) {
+                            for (tx in txMin..txMax) {
+                                val tileNw = com.geofield.maps.osm.OsmProjection.worldPixelToLatLon(tx * 256.0, ty * 256.0, estZ.toDouble())
+                                val tileSe = com.geofield.maps.osm.OsmProjection.worldPixelToLatLon((tx + 1) * 256.0, (ty + 1) * 256.0, estZ.toDouble())
+                                val ptNw = transform.geoToPage(tileNw.latitude, tileNw.longitude) ?: continue
+                                val ptSe = transform.geoToPage(tileSe.latitude, tileSe.longitude) ?: continue
+                                val scrNw = pageToScreen(ptNw)
+                                val scrSe = pageToScreen(ptSe)
+                                val dl = minOf(scrNw.x, scrSe.x).roundToInt()
+                                val dt = minOf(scrNw.y, scrSe.y).roundToInt()
+                                val dw = kotlin.math.abs(scrSe.x - scrNw.x).roundToInt().coerceAtLeast(1)
+                                val dh = kotlin.math.abs(scrSe.y - scrNw.y).roundToInt().coerceAtLeast(1)
+                                val bmp = bingTileManager.getMemoryTile(com.geofield.maps.osm.OsmBasemapStyle.SATELLITE, estZ, tx, ty)
+                                if (bmp != null) {
+                                    drawImage(
+                                        image = bmp.asImageBitmap(),
+                                        dstOffset = IntOffset(dl, dt),
+                                        dstSize = IntSize(dw + 1, dh + 1)
+                                    )
+                                } else if (!bingTileManager.isFetching(com.geofield.maps.osm.OsmBasemapStyle.SATELLITE, estZ, tx, ty)) {
+                                    scope.launch {
+                                        val loaded = bingTileManager.loadTile(com.geofield.maps.osm.OsmBasemapStyle.SATELLITE, estZ, tx, ty)
+                                        if (loaded != null) bingTileTick++
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             val dstLeft = ((baseL - cx) * zoom + cx + pan.x).roundToInt()
             val dstTop = ((baseT - cy) * zoom + cy + pan.y).roundToInt()
             val dstWidth = (baseW * zoom).roundToInt().coerceAtLeast(1)
             val dstHeight = (baseH * zoom).roundToInt().coerceAtLeast(1)
+            val pdfAlpha = pdfOpacity.coerceIn(0f, 1f)
 
             // 1A. Draw base full-page PDF bitmap (instant, never blank during fast pan/zoom)
-            drawImage(
-                image = baseImageBitmap,
-                dstOffset = IntOffset(dstLeft, dstTop),
-                dstSize = IntSize(dstWidth, dstHeight)
-            )
+            if (pdfAlpha > 0.01f) {
+                drawImage(
+                    image = baseImageBitmap,
+                    dstOffset = IntOffset(dstLeft, dstTop),
+                    dstSize = IntSize(dstWidth, dstHeight),
+                    alpha = pdfAlpha
+                )
+            }
 
             // 1B. Overlay dynamic high-resolution vector tile when zoomed in (zero blur up to 25x!)
-            if (highResTile != null && tileImageBitmap != null && zoom > 1.25f) {
+            if (pdfAlpha > 0.01f && highResTile != null && tileImageBitmap != null && zoom > 1.25f) {
                 val r = highResTile.region
                 val tileTL = pageToScreen(PagePoint(r.left, r.top))
                 val tileBR = pageToScreen(PagePoint(r.right, r.bottom))
@@ -444,7 +533,8 @@ fun InteractiveGeoMapCanvas(
                     drawImage(
                         image = tileImageBitmap,
                         dstOffset = IntOffset(tileTL.x.roundToInt(), tileTL.y.roundToInt()),
-                        dstSize = IntSize(tW, tH)
+                        dstSize = IntSize(tW, tH),
+                        alpha = pdfAlpha
                     )
                 }
             }

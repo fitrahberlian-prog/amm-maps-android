@@ -32,11 +32,14 @@ import androidx.compose.material.icons.filled.GpsNotFixed
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.SatelliteAlt
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
@@ -54,6 +57,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -182,6 +186,44 @@ fun MapViewerScreen(
         }
     }
 
+    // Compute ΔRL (Elevation Difference) & Slope % between first and last measure points (snapping to nearest placemark with elevation within 20m, or GPS)
+    val measureElevStats = remember(isOsm, state.osmMeasurePoints, state.measurePoints, visiblePlacemarks, transform, totalMeasureMeters) {
+        val startGeo: com.geofield.maps.geopdf.GeoPoint? = if (isOsm) {
+            state.osmMeasurePoints.firstOrNull()
+        } else {
+            state.measurePoints.firstOrNull()?.let { transform.pageToGeo(it.x, it.y) }
+        }
+        val endGeo: com.geofield.maps.geopdf.GeoPoint? = if (isOsm) {
+            state.osmMeasurePoints.lastOrNull()
+        } else {
+            state.measurePoints.lastOrNull()?.let { transform.pageToGeo(it.x, it.y) }
+        }
+        if (startGeo != null && endGeo != null && measureCount >= 2 && totalMeasureMeters > 0.1) {
+            fun resolveElev(g: com.geofield.maps.geopdf.GeoPoint): Double? {
+                if (g.altitude != null) return g.altitude
+                var bestDist = 25.0
+                var bestAlt: Double? = null
+                for (pm in visiblePlacemarks) {
+                    val alt = pm.altitude ?: continue
+                    val d = GeoMath.distanceMeters(g, com.geofield.maps.geopdf.GeoPoint(pm.latitude, pm.longitude))
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestAlt = alt
+                    }
+                }
+                return bestAlt
+            }
+            val z1 = resolveElev(startGeo)
+            val z2 = resolveElev(endGeo)
+            if (z1 != null && z2 != null) {
+                val dRl = z2 - z1
+                val slopePct = (kotlin.math.abs(dRl) / totalMeasureMeters) * 100.0
+                val slopeDeg = Math.toDegrees(kotlin.math.atan2(kotlin.math.abs(dRl), totalMeasureMeters))
+                Triple(dRl, slopePct, slopeDeg)
+            } else null
+        } else null
+    }
+
     var liveMetersPerPixel by remember(map.id) { mutableStateOf<Double?>(null) }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -198,6 +240,7 @@ fun MapViewerScreen(
                 stakeoutTarget = state.stakeoutTarget,
                 showLabels = state.showMapLabels,
                 hazardZones = state.hazardZones,
+                isTouchLocked = state.isTouchLocked,
                 jumpRequest = state.osmJump,
                 zoomCommandNonce = zoomCommand,
                 onCrosshairGeoChanged = { viewModel.updateOsmCrosshairGeo(it) },
@@ -223,6 +266,9 @@ fun MapViewerScreen(
                 stakeoutTarget = state.stakeoutTarget,
                 showLabels = state.showMapLabels,
                 hazardZones = state.hazardZones,
+                showBingSatelliteUnderlay = state.showBingSatelliteUnderlay,
+                pdfOpacity = state.pdfOpacity,
+                isTouchLocked = state.isTouchLocked,
                 cameraJump = state.cameraJump,
                 zoomCommandNonce = zoomCommand,
                 onCrosshairChanged = { viewModel.updateCrosshairPagePoint(it) },
@@ -353,6 +399,15 @@ fun MapViewerScreen(
                                     showThemeDialog = true
                                 }
                             )
+                            if (!isOsm && transform.isGeoreferenced) {
+                                DropdownMenuItem(
+                                    text = { Text(if (state.showBingSatelliteUnderlay) "Matikan Underlay Satelit Bing" else "Underlay Satelit Bing + Opacity") },
+                                    onClick = {
+                                        showMenu = false
+                                        viewModel.toggleBingSatelliteUnderlay()
+                                    }
+                                )
+                            }
                             if (!isOsm) {
                                 DropdownMenuItem(
                                     text = { Text("Bagikan Peta PDF") },
@@ -611,6 +666,37 @@ fun MapViewerScreen(
                     onClick = { showCompassDialog = true }
                 )
             }
+
+            // v5.3.0 Out-of-Bounds GPS Notice ("Peta di luar lokasi GPS")
+            if (state.outOfBoundsGpsBanner) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xEED97706),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Peta di luar lokasi GPS",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        IconButton(
+                            onClick = { viewModel.dismissOutOfBoundsBanner() },
+                            modifier = Modifier.size(22.dp)
+                        ) {
+                            Icon(Icons.Default.Close, "Tutup", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
         }
 
         // Right-side Floating Action Cluster
@@ -621,6 +707,19 @@ fun MapViewerScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // v5.3.0 Rain / Glove Screen Lock toggle
+            SmallFloatingActionButton(
+                onClick = { viewModel.toggleTouchLock() },
+                containerColor = if (state.isTouchLocked) Color(0xFFDC2626) else MaterialTheme.colorScheme.surface,
+                contentColor = if (state.isTouchLocked) Color.White else MaterialTheme.colorScheme.onSurface,
+                shape = CircleShape
+            ) {
+                Icon(
+                    imageVector = if (state.isTouchLocked) Icons.Default.Lock else Icons.Default.LockOpen,
+                    contentDescription = "Kunci Layar Hujan / Sarung Tangan"
+                )
+            }
+
             if (isOsm) {
                 SmallFloatingActionButton(
                     onClick = { viewModel.cycleOsmBasemap() },
@@ -628,7 +727,16 @@ fun MapViewerScreen(
                     contentColor = Color.White,
                     shape = CircleShape
                 ) {
-                    Icon(Icons.Default.Map, contentDescription = "Ganti Basemap OSM / Topo / Satelit")
+                    Icon(Icons.Default.Map, contentDescription = "Ganti Basemap")
+                }
+            } else if (transform.isGeoreferenced) {
+                SmallFloatingActionButton(
+                    onClick = { viewModel.toggleBingSatelliteUnderlay() },
+                    containerColor = if (state.showBingSatelliteUnderlay) Color(0xFF047857) else MaterialTheme.colorScheme.surface,
+                    contentColor = if (state.showBingSatelliteUnderlay) Color.White else Color(0xFF047857),
+                    shape = CircleShape
+                ) {
+                    Icon(Icons.Default.SatelliteAlt, contentDescription = "Underlay Satelit Bing")
                 }
             }
 
@@ -713,6 +821,75 @@ fun MapViewerScreen(
                             }
                         }
 
+                        // v5.3.0 Rain / Glove Lock indicator banner
+                        if (state.isTouchLocked) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xEE1E293B),
+                                shadowElevation = 6.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Icon(Icons.Default.Lock, null, tint = Color(0xFFF87171), modifier = Modifier.size(16.dp))
+                                        Text(
+                                            text = "Layar Terkunci (Hujan / Sarung Tangan)",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                    TextButton(onClick = { viewModel.toggleTouchLock() }) {
+                                        Text("Buka Kunci", color = Color(0xFF4ADE80), fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        // v5.3.0 Bing Satellite Underlay + PDF Opacity Slider (0-100%)
+                        if (!isOsm && state.showBingSatelliteUnderlay) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xEE0F172A),
+                                shadowElevation = 6.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "PDF ${(state.pdfOpacity * 100).toInt()}%",
+                                        color = Color(0xFFA7F3D0),
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                    Slider(
+                                        value = state.pdfOpacity,
+                                        onValueChange = { viewModel.setPdfOpacity(it) },
+                                        valueRange = 0f..1f,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { viewModel.toggleBingSatelliteUnderlay() },
+                                        modifier = Modifier.size(24.dp)
+                                    ) {
+                                        Icon(Icons.Default.Close, "Tutup Underlay", tint = Color.White, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+
                         // v5.2 Unsafe Radius Red Banner + Mute Toggle
                         state.geofenceAlert?.let { alert ->
                             Surface(
@@ -764,6 +941,44 @@ fun MapViewerScreen(
                         }
 
                         state.stakeoutTarget?.let { stTarget ->
+                            if (state.stakeoutQueue.size > 1) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xEE047857),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "Multi-Stakeout: Patok ${state.stakeoutQueueIndex + 1}/${state.stakeoutQueue.size} (${stTarget.label})",
+                                            color = Color.White,
+                                            fontWeight = FontWeight.Bold,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(7.dp),
+                                            color = Color(0x33FFFFFF),
+                                            modifier = Modifier.clickable { viewModel.advanceStakeoutQueue(markCurrentDone = true) }
+                                        ) {
+                                            Text(
+                                                text = if (state.stakeoutQueueIndex + 1 < state.stakeoutQueue.size) "Patok Berikutnya ✓" else "Selesai Semua ✓",
+                                                color = Color.White,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                             if (state.showBullseyeMode) {
                                 StakeoutBullseyeCard(
                                     target = stTarget,
@@ -844,7 +1059,7 @@ fun MapViewerScreen(
                                 )
                                 BottomMapAction(
                                     icon = Icons.Default.FileOpen,
-                                    label = "KMZ / DXF",
+                                    label = "KMZ / CSV",
                                     tint = MaterialTheme.colorScheme.secondary,
                                     onClick = onImportKmlClick
                                 )
@@ -958,12 +1173,12 @@ fun MapViewerScreen(
                                         fontWeight = FontWeight.Bold
                                     )
                                     val sub = buildString {
-                                        append("Ketuk peta untuk menambah titik ukur ($measureCount)")
+                                        append("Ketuk peta / + Titik ($measureCount)")
                                         lastSegmentBearing?.let { b ->
                                             append(
                                                 String.format(
                                                     Locale.US,
-                                                    " • Azimuth %.0f° %s",
+                                                    " • Az %.0f° %s",
                                                     b,
                                                     GeoMath.cardinalDirection(b)
                                                 )
@@ -975,6 +1190,19 @@ fun MapViewerScreen(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    measureElevStats?.let { (dRl, slopePct, slopeDeg) ->
+                                        val sign = if (dRl >= 0.0) "+" else ""
+                                        Text(
+                                            text = String.format(
+                                                Locale.US,
+                                                "ΔRL: %s%.2f m  •  Kemiringan: %.1f%% (%.1f°)",
+                                                sign, dRl, slopePct, slopeDeg
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF059669)
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { viewModel.setToolMode(MapToolMode.NORMAL) },
@@ -1139,6 +1367,11 @@ fun MapViewerScreen(
             onSelectPlacemark = { viewModel.jumpCameraToPlacemark(it) },
             onEditPlacemark = { viewModel.openEditPlacemark(it) },
             onDeletePlacemark = { viewModel.deletePlacemark(it) },
+            onStartMultiStakeout = { list ->
+                if (!gpsState.isTracking) onRequestGpsClick()
+                viewModel.startMultiPointStakeout(list)
+            },
+            completedStakeoutLabels = state.completedStakeoutLabels,
             onDismiss = { showLayersSheet = false }
         )
     }
@@ -1304,49 +1537,48 @@ fun MapViewerScreen(
     }
 
     if (showExportDialog) {
-        var exportAsKmz by remember { mutableStateOf(true) }
+        var exportFormat by remember { mutableStateOf("KMZ") } // "KMZ", "KML", "CSV"
+        fun runExport(dest: ExportDestination) {
+            showExportDialog = false
+            when (exportFormat) {
+                "CSV" -> viewModel.exportPlacemarksCsv(dest)
+                "KML" -> viewModel.exportPlacemarks(asKmz = false, destination = dest)
+                else -> viewModel.exportPlacemarks(asKmz = true, destination = dest)
+            }
+        }
         AlertDialog(
             onDismissRequest = { showExportDialog = false },
             title = { Text("Ekspor Data Peta", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "${visiblePlacemarks.size} titik aktif siap diekspor beserta atribut lapangan & simbol Avenza.",
+                        text = "${visiblePlacemarks.size} titik aktif siap diekspor (Kompatibel Avenza / Excel).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    // Format selector: KMZ vs KML
+                    // Format selector: KMZ vs KML vs CSV (Excel)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        if (exportAsKmz) {
-                            Button(
-                                onClick = { exportAsKmz = true },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("KMZ (Foto)") }
-                            OutlinedButton(
-                                onClick = { exportAsKmz = false },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("KML") }
-                        } else {
-                            OutlinedButton(
-                                onClick = { exportAsKmz = true },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("KMZ (Foto)") }
-                            Button(
-                                onClick = { exportAsKmz = false },
-                                modifier = Modifier.weight(1f)
-                            ) { Text("KML") }
+                        listOf("KMZ" to "KMZ", "KML" to "KML", "CSV" to "CSV Excel").forEach { (key, label) ->
+                            if (exportFormat == key) {
+                                Button(
+                                    onClick = { exportFormat = key },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(label, maxLines = 1) }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { exportFormat = key },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(label, maxLines = 1) }
+                            }
                         }
                     }
 
                     // 4 Export Destinations
                     Button(
-                        onClick = {
-                            showExportDialog = false
-                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.SAVE_TO_DEVICE)
-                        },
+                        onClick = { runExport(ExportDestination.SAVE_TO_DEVICE) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1354,10 +1586,7 @@ fun MapViewerScreen(
                         Text("Simpan ke Perangkat (File)")
                     }
                     OutlinedButton(
-                        onClick = {
-                            showExportDialog = false
-                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.QUICK_SHARE)
-                        },
+                        onClick = { runExport(ExportDestination.QUICK_SHARE) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1365,10 +1594,7 @@ fun MapViewerScreen(
                         Text("Bagikan via Quick Share")
                     }
                     OutlinedButton(
-                        onClick = {
-                            showExportDialog = false
-                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.WHATSAPP)
-                        },
+                        onClick = { runExport(ExportDestination.WHATSAPP) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1376,10 +1602,7 @@ fun MapViewerScreen(
                         Text("Bagikan via WhatsApp")
                     }
                     OutlinedButton(
-                        onClick = {
-                            showExportDialog = false
-                            viewModel.exportPlacemarks(exportAsKmz, ExportDestination.OTHER_PLATFORMS)
-                        },
+                        onClick = { runExport(ExportDestination.OTHER_PLATFORMS) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))

@@ -37,6 +37,7 @@ class LiveIslandNotificationManager(context: Context) {
         private const val CHANNEL_UNSAFE = "amm_live_island_unsafe"
         private const val NOTIF_ID_STAKEOUT = 5201
         private const val NOTIF_ID_UNSAFE = 5202
+        const val NOTIF_ID_FOREGROUND = 5300
     }
 
     init {
@@ -189,6 +190,46 @@ class LiveIslandNotificationManager(context: Context) {
 
     fun clearUnsafeRadiusIsland() {
         notificationManager?.cancel(NOTIF_ID_UNSAFE)
+    }
+
+    fun buildForegroundNotification(
+        title: String,
+        body: String,
+        chip: String,
+        urgent: Boolean
+    ): Notification {
+        val channelId = if (urgent) CHANNEL_UNSAFE else CHANNEL_STAKEOUT
+        val accentHex = if (urgent) "#DC2626" else "#EA580C"
+        val colorArgb = if (urgent) 0xFFDC2626.toInt() else 0xFFEA580C.toInt()
+        val extras = buildHyperIslandExtras(
+            ticker = chip,
+            title = title,
+            content = body,
+            highlightText = chip,
+            accentHex = accentHex,
+            urgent = urgent
+        )
+        val largeLogo = runCatching {
+            BitmapFactory.decodeResource(appContext.resources, R.drawable.amm_maps_logo)
+        }.getOrNull()
+
+        return NotificationCompat.Builder(appContext, channelId)
+            .setSmallIcon(R.drawable.ic_launcher_amm_fg)
+            .setLargeIcon(largeLogo)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSubText("AMM Maps")
+            .setColor(colorArgb)
+            .setColorized(true)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(!urgent)
+            .setPriority(if (urgent) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(if (urgent) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_NAVIGATION)
+            .setContentIntent(launchIntent())
+            .addExtras(extras)
+            .build()
     }
 
     fun clearAll() {

@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -89,6 +92,12 @@
                 <data android:scheme="wear" android:host="*" android:pathPrefix="/amm/pending_point" />
             </intent-filter>
         </service>
+
+        <!-- Foreground Service for background Stakeout, Unsafe Radius alerts & Xiaomi Hyper Island -->
+        <service
+            android:name=".field.FieldAlertForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
 
     </application>
 </manifest>

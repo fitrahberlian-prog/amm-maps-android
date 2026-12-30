@@ -78,6 +78,7 @@ fun NtripRtkClientDialog(
     onDismiss: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    var correctionMode by remember { mutableStateOf(initialConfig.correctionMode) }
     var transport by remember { mutableStateOf(initialConfig.roverTransport) }
     var profileName by remember { mutableStateOf(initialConfig.profileName) }
     var host by remember { mutableStateOf(initialConfig.host) }
@@ -102,14 +103,14 @@ fun NtripRtkClientDialog(
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Default.SatelliteAlt, null, tint = Color(0xFF059669))
-                Text("Klien RTK Stonex", fontWeight = FontWeight.Bold)
+                Text("RTK GNSS (NTRIP / Radio Base)", fontWeight = FontWeight.Bold)
             }
         },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 510.dp)
+                    .heightIn(max = 520.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
@@ -146,12 +147,44 @@ fun NtripRtkClientDialog(
                                 if (it < 1.0f) String.format(Locale.US, "%.1f cm", it * 100f)
                                 else String.format(Locale.US, "%.2f m", it)
                             } ?: "-"
+                            val ageTxt = fix.diffAgeSeconds?.let { String.format(Locale.US, " • Age %.1fs", it) } ?: ""
                             Text(
-                                text = "Sat: ${fix.satellites} • HDOP: ${fix.hdop ?: "-"} • HRMS: $hrmsTxt",
+                                text = "Sat: ${fix.satellites} • HDOP: ${fix.hdop ?: "-"} • HRMS: $hrmsTxt$ageTxt",
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
+                    }
+                }
+
+                // Correction Source Mode: NTRIP Internet vs Radio Base UHF Offline
+                Text("Sumber Koreksi RTK", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilterChip(
+                        selected = correctionMode == com.geofield.maps.location.RtkCorrectionMode.RADIO_BASE_UHF,
+                        onClick = { correctionMode = com.geofield.maps.location.RtkCorrectionMode.RADIO_BASE_UHF },
+                        label = { Text("Radio Base (UHF)") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = correctionMode == com.geofield.maps.location.RtkCorrectionMode.NTRIP_INTERNET,
+                        onClick = { correctionMode = com.geofield.maps.location.RtkCorrectionMode.NTRIP_INTERNET },
+                        label = { Text("NTRIP (Internet)") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (correctionMode == com.geofield.maps.location.RtkCorrectionMode.RADIO_BASE_UHF) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF059669).copy(alpha = 0.10f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Mode Offline (Tanpa Internet): Rover menerima sinyal Radio UHF langsung dari Base terpasang, lalu mengirim koordinat & elevasi FIX/FLOAT/SINGLE ke HP via Bluetooth.",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(9.dp)
+                        )
                     }
                 }
 
@@ -177,7 +210,7 @@ fun NtripRtkClientDialog(
                 }
 
                 // Rover Connection Mode (Bluetooth SPP Stonex / TCP)
-                Text("Koneksi Rover Stonex", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                Text("Koneksi Rover Stonex / GNSS", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = transport == "BLUETOOTH",
@@ -195,7 +228,7 @@ fun NtripRtkClientDialog(
                 if (transport == "BLUETOOTH") {
                     if (pairedBtDevices.isEmpty()) {
                         Text(
-                            "Pasangkan rover Stonex di Pengaturan Bluetooth HP.",
+                            "Pasangkan rover RTK di Pengaturan Bluetooth HP.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -254,131 +287,134 @@ fun NtripRtkClientDialog(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f)
                     )
-                    OutlinedTextField(
-                        value = ggaDelay,
-                        onValueChange = { ggaDelay = it.filter(Char::isDigit) },
-                        label = { Text("Kirim GGA (dtk)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                // CORS NTRIP Server Settings (Auto-filled IDN: PTVI MIND ID)
-                Text("Server NTRIP (CORS)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-                OutlinedTextField(
-                    value = profileName,
-                    onValueChange = { profileName = it },
-                    label = { Text("Nama Server") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = { host = it },
-                        label = { Text("IP / Host") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1.5f)
-                    )
-                    OutlinedTextField(
-                        value = port,
-                        onValueChange = { port = it.filter(Char::isDigit) },
-                        label = { Text("Port") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.weight(0.8f)
-                    )
-                }
-
-                // NTRIP Version selector
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text("Versi NTRIP:", style = MaterialTheme.typography.labelSmall)
-                    listOf("2.0", "1.0").forEach { v ->
-                        FilterChip(
-                            selected = ntripVersion == v,
-                            onClick = { ntripVersion = v },
-                            label = { Text("v$v") }
+                    if (correctionMode == com.geofield.maps.location.RtkCorrectionMode.NTRIP_INTERNET) {
+                        OutlinedTextField(
+                            value = ggaDelay,
+                            onValueChange = { ggaDelay = it.filter(Char::isDigit) },
+                            label = { Text("Kirim GGA (dtk)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
                         )
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (correctionMode == com.geofield.maps.location.RtkCorrectionMode.NTRIP_INTERNET) {
+                    // CORS NTRIP Server Settings (Auto-filled IDN: PTVI MIND ID)
+                    Text("Server NTRIP (CORS)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                     OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("User") },
+                        value = profileName,
+                        onValueChange = { profileName = it },
+                        label = { Text("Nama Server") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("Password") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                OutlinedTextField(
-                    value = mountpoint,
-                    onValueChange = { mountpoint = it },
-                    label = { Text("Mountpoint") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedButton(
-                    onClick = {
-                        loadingMounts = true
-                        mountMsg = null
-                        scope.launch {
-                            val res = onFetchMountpoints(
-                                host.trim(),
-                                port.toIntOrNull() ?: 2001,
-                                username.trim(),
-                                password,
-                                ntripVersion
-                            )
-                            loadingMounts = false
-                            res.onSuccess { list ->
-                                mountpoints = list
-                                mountMsg = if (list.isEmpty()) "Tidak ada mountpoint" else "${list.size} mountpoint tersedia"
-                            }.onFailure { err ->
-                                mountMsg = "Gagal: ${err.message ?: "cek koneksi"}"
-                            }
-                        }
-                    },
-                    enabled = !loadingMounts && host.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    if (loadingMounts) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = host,
+                            onValueChange = { host = it },
+                            label = { Text("IP / Host") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.5f)
+                        )
+                        OutlinedTextField(
+                            value = port,
+                            onValueChange = { port = it.filter(Char::isDigit) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(0.8f)
+                        )
                     }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Ambil Daftar Mountpoint")
-                }
 
-                if (mountMsg != null) {
-                    Text(mountMsg!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (mountpoints.isNotEmpty()) {
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        mountpoints.take(12).forEach { mp ->
+                        Text("Versi NTRIP:", style = MaterialTheme.typography.labelSmall)
+                        listOf("2.0", "1.0").forEach { v ->
                             FilterChip(
-                                selected = mountpoint.equals(mp, ignoreCase = true),
-                                onClick = { mountpoint = mp },
-                                label = { Text(mp) }
+                                selected = ntripVersion == v,
+                                onClick = { ntripVersion = v },
+                                label = { Text("v$v") }
                             )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = username,
+                            onValueChange = { username = it },
+                            label = { Text("User") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = { Text("Password") },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = mountpoint,
+                        onValueChange = { mountpoint = it },
+                        label = { Text("Mountpoint") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            loadingMounts = true
+                            mountMsg = null
+                            scope.launch {
+                                val res = onFetchMountpoints(
+                                    host.trim(),
+                                    port.toIntOrNull() ?: 2001,
+                                    username.trim(),
+                                    password,
+                                    ntripVersion
+                                )
+                                loadingMounts = false
+                                res.onSuccess { list ->
+                                    mountpoints = list
+                                    mountMsg = if (list.isEmpty()) "Tidak ada mountpoint" else "${list.size} mountpoint tersedia"
+                                }.onFailure { err ->
+                                    mountMsg = "Gagal: ${err.message ?: "cek koneksi"}"
+                                }
+                            }
+                        },
+                        enabled = !loadingMounts && host.isNotBlank(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        if (loadingMounts) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text("Ambil Daftar Mountpoint")
+                    }
+
+                    if (mountMsg != null) {
+                        Text(mountMsg!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (mountpoints.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            mountpoints.take(12).forEach { mp ->
+                                FilterChip(
+                                    selected = mountpoint.equals(mp, ignoreCase = true),
+                                    onClick = { mountpoint = mp },
+                                    label = { Text(mp) }
+                                )
+                            }
                         }
                     }
                 }
@@ -395,6 +431,7 @@ fun NtripRtkClientDialog(
                     onClick = {
                         onConnect(
                             NtripConfig(
+                                correctionMode = correctionMode,
                                 profileName = profileName.trim().ifBlank { "IDN: PTVI (MIND ID)" },
                                 host = host.trim(),
                                 port = port.toIntOrNull() ?: 2001,
@@ -412,7 +449,7 @@ fun NtripRtkClientDialog(
                             )
                         )
                     }
-                ) { Text("Hubungkan") }
+                ) { Text(if (correctionMode == com.geofield.maps.location.RtkCorrectionMode.RADIO_BASE_UHF) "Hubungkan Radio" else "Hubungkan") }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Tutup") } }

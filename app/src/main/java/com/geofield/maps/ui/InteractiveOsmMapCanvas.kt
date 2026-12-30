@@ -95,6 +95,7 @@ fun InteractiveOsmMapCanvas(
     stakeoutTarget: com.geofield.maps.geopdf.StakeoutTarget? = null,
     showLabels: Boolean = true,
     hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
+    isTouchLocked: Boolean = false,
     jumpRequest: OsmJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
     onCrosshairGeoChanged: (GeoPoint) -> Unit,
@@ -218,6 +219,7 @@ fun InteractiveOsmMapCanvas(
     val currentKmlLayers by rememberUpdatedState(kmlLayers)
     val currentToolMode by rememberUpdatedState(toolMode)
     val currentBasemap by rememberUpdatedState(basemapStyle)
+    val currentLocked by rememberUpdatedState(isTouchLocked)
 
     val labelTextPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -255,7 +257,7 @@ fun InteractiveOsmMapCanvas(
             .pointerInput(mapId, basemapStyle) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                    if (currentToolMode != MapToolMode.NORMAL) return@awaitEachGesture
+                    if (currentLocked || currentToolMode != MapToolMode.NORMAL) return@awaitEachGesture
                     val startPos = down.position
                     val downId = down.id
 
@@ -334,12 +336,12 @@ fun InteractiveOsmMapCanvas(
             }
             .pointerInput(mapId, basemapStyle) {
                 detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
-                    if (draggingPlacemark != null) return@detectTransformGestures
+                    if (currentLocked || draggingPlacemark != null) return@detectTransformGestures
+                    if (!gestureZoom.isFinite() || gestureZoom <= 0.1f || !centroid.x.isFinite() || !centroid.y.isFinite()) return@detectTransformGestures
                     val maxZ = currentBasemap.maxZoom.toDouble()
                     val oldZ = zoomLevel
-                    val zoomDelta = if (gestureZoom > 0f && gestureZoom != 1f) {
-                        ln(gestureZoom.toDouble()) / ln(2.0)
-                    } else 0.0
+                    val safeZoom = gestureZoom.coerceIn(0.6f, 1.8f)
+                    val zoomDelta = if (safeZoom != 1f) ln(safeZoom.toDouble()) / ln(2.0) else 0.0
                     val newZ = (oldZ + zoomDelta).coerceIn(3.0, maxZ)
 
                     // Keep pinch centroid geographically anchored
@@ -353,14 +355,17 @@ fun InteractiveOsmMapCanvas(
                     val newCenterPx = anchorPx - (centroid.x - canvasSize.width / 2.0) - gesturePan.x
                     val newCenterPy = anchorPy - (centroid.y - canvasSize.height / 2.0) - gesturePan.y
                     val newCenter = OsmProjection.worldPixelToLatLon(newCenterPx, newCenterPy, newZ)
-                    centerLat = newCenter.latitude
-                    centerLon = newCenter.longitude
-                    onCrosshairGeoChanged(newCenter)
+                    if (newCenter.latitude.isFinite() && newCenter.longitude.isFinite()) {
+                        centerLat = newCenter.latitude.coerceIn(-85.0, 85.0)
+                        centerLon = newCenter.longitude.coerceIn(-180.0, 180.0)
+                        onCrosshairGeoChanged(GeoPoint(centerLat, centerLon))
+                    }
                 }
             }
             .pointerInput(mapId, basemapStyle) {
                 detectTapGestures(
                     onDoubleTap = { tapPos ->
+                        if (currentLocked) return@detectTapGestures
                         val anchorGeo = screenToGeo(tapPos)
                         val newZ = (zoomLevel + 1.5).coerceAtMost(currentBasemap.maxZoom.toDouble())
                         zoomLevel = newZ
@@ -369,6 +374,7 @@ fun InteractiveOsmMapCanvas(
                         onCrosshairGeoChanged(anchorGeo)
                     },
                     onTap = { tapPos ->
+                        if (currentLocked) return@detectTapGestures
                         if (currentToolMode == MapToolMode.MEASURE_DISTANCE) {
                             onMeasureTapGeoPoint(screenToGeo(tapPos))
                             return@detectTapGestures

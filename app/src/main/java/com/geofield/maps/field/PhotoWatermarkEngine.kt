@@ -216,6 +216,66 @@ object PhotoWatermarkEngine {
                 y += lineHeight
             }
 
+            // v5.3.0 Visual Compass Rose & Directional Arrow Stamp on bottom-right of watermark box
+            info.azimuthDeg?.let { az ->
+                val compassR = (minOf(boxRect.height() * 0.40f, unit * 2.25f)).coerceAtLeast(unit * 1.35f)
+                val ccx = boxRect.right - pad - compassR
+                val ccy = boxRect.centerY()
+
+                val dialBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(215, 15, 23, 42)
+                }
+                val dialRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = (unit * 0.10f).coerceAtLeast(1.8f)
+                    color = Color.argb(230, 52, 211, 153)
+                }
+                canvas.drawCircle(ccx, ccy, compassR, dialBg)
+                canvas.drawCircle(ccx, ccy, compassR, dialRing)
+
+                // Cardinal N marker at top
+                val nPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(248, 113, 113)
+                    textSize = compassR * 0.38f
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    textAlign = Paint.Align.CENTER
+                }
+                canvas.drawText("N", ccx, ccy - compassR * 0.56f, nPaint)
+
+                // Rotated needle pointing along camera azimuth
+                canvas.save()
+                canvas.rotate(az, ccx, ccy)
+                val northArrow = android.graphics.Path().apply {
+                    moveTo(ccx, ccy - compassR * 0.70f)
+                    lineTo(ccx - compassR * 0.22f, ccy)
+                    lineTo(ccx + compassR * 0.22f, ccy)
+                    close()
+                }
+                val southArrow = android.graphics.Path().apply {
+                    moveTo(ccx, ccy + compassR * 0.65f)
+                    lineTo(ccx - compassR * 0.18f, ccy)
+                    lineTo(ccx + compassR * 0.18f, ccy)
+                    close()
+                }
+                val redNeedle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(239, 68, 68) }
+                val whiteNeedle = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(226, 232, 240) }
+                canvas.drawPath(northArrow, redNeedle)
+                canvas.drawPath(southArrow, whiteNeedle)
+                canvas.restore()
+
+                val pivotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+                canvas.drawCircle(ccx, ccy, compassR * 0.11f, pivotPaint)
+
+                val degPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.rgb(167, 243, 208)
+                    textSize = compassR * 0.30f
+                    typeface = Typeface.MONOSPACE
+                    textAlign = Paint.Align.CENTER
+                }
+                val normAz = ((az % 360f) + 360f) % 360f
+                canvas.drawText(String.format(Locale.US, "%.0f°", normAz), ccx, ccy + compassR * 0.88f, degPaint)
+            }
+
             FileOutputStream(photoFile).use { out ->
                 bmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
             }

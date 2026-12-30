@@ -51,6 +51,11 @@ enum class RtkFixQuality(
     }
 }
 
+enum class RtkCorrectionMode(val label: String) {
+    NTRIP_INTERNET("NTRIP (Internet)"),
+    RADIO_BASE_UHF("Radio Base (UHF Offline)")
+}
+
 data class NmeaGnssFix(
     val latitude: Double,
     val longitude: Double,
@@ -61,16 +66,19 @@ data class NmeaGnssFix(
     val hdop: Float?,
     val hrmsMeters: Float?,
     val vrmsMeters: Float?,
+    val diffAgeSeconds: Float? = null,
     val bearingDeg: Float? = null,
     val speedMps: Float? = null,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
 /**
- * NTRIP CORS + Stonex RTK GNSS configuration.
- * Pre-filled with PT AMM / IDN: PTVI (MIND ID) CORS defaults (NTRIP 2.0, bboh-rtcm3msm5, 5s GGA, 2.0m pole).
+ * RTK GNSS configuration supporting BOTH:
+ * 1) NTRIP CORS over Internet (pre-filled with IDN: PTVI MIND ID, NTRIP 2.0, bboh-rtcm3msm5)
+ * 2) Direct UHF Radio Base (Offline / No Internet — reads live RTK NMEA directly from Stonex/GNSS Rover via BT/TCP)
  */
 data class NtripConfig(
+    val correctionMode: RtkCorrectionMode = RtkCorrectionMode.NTRIP_INTERNET,
     val profileName: String = "IDN: PTVI (MIND ID)",
     val host: String = "114.8.141.81",
     val port: Int = 2001,
@@ -90,6 +98,7 @@ data class NtripConfig(
 data class NtripClientStatus(
     val isConnected: Boolean = false,
     val isNtripStreaming: Boolean = false,
+    val activeCorrectionMode: RtkCorrectionMode = RtkCorrectionMode.NTRIP_INTERNET,
     val rtcmBytesReceived: Long = 0L,
     val nmeaSentencesCount: Int = 0,
     val latestFix: NmeaGnssFix? = null,
@@ -138,6 +147,7 @@ object NmeaParser {
                 val rawAlt = parts[9].toDoubleOrNull()
                 val groundAlt = rawAlt?.let { it - poleHeightMeters }
                 val geoid = parts[11].toDoubleOrNull()
+                val diffAge = parts.getOrNull(13)?.toFloatOrNull()
                 val fixQ = RtkFixQuality.fromGgaCode(q)
 
                 val hrms = if (lastLatStd != null && lastLonStd != null) {
@@ -161,6 +171,7 @@ object NmeaParser {
                     hdop = hdop,
                     hrmsMeters = hrms,
                     vrmsMeters = lastAltStd,
+                    diffAgeSeconds = diffAge,
                     bearingDeg = lastBearing,
                     speedMps = lastSpeedMps
                 )
@@ -313,12 +324,14 @@ class NtripGnssClient(
                     sock.getInputStream()
                 }
 
+                val isRadioBase = config.correctionMode == RtkCorrectionMode.RADIO_BASE_UHF
                 _status.value = _status.value.copy(
                     isConnected = true,
-                    statusText = "Terhubung • Membaca NMEA"
+                    activeCorrectionMode = config.correctionMode,
+                    statusText = if (isRadioBase) "Radio Base UHF • Membaca NMEA" else "Terhubung • Membaca NMEA"
                 )
 
-                if (config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
+                if (!isRadioBase && config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
                     startNtripStream(config)
                 }
 
@@ -331,12 +344,15 @@ class NtripGnssClient(
                     val parsed = NmeaParser.parseLine(line, poleHeightMeters = config.poleHeightMeters)
                     val cur = _status.value
                     if (parsed != null) {
+                        val ageSuffix = parsed.diffAgeSeconds?.let { String.format(Locale.US, " • Age %.1fs", it) } ?: ""
+                        val modePrefix = if (isRadioBase) "UHF " else ""
                         _status.value = cur.copy(
                             isConnected = true,
+                            activeCorrectionMode = config.correctionMode,
                             nmeaSentencesCount = cur.nmeaSentencesCount + 1,
                             latestFix = parsed,
                             lastRawNmea = line.take(80),
-                            statusText = "${parsed.fixQuality.shortBadge} • ${parsed.satellites} sat • HDOP ${parsed.hdop ?: "-"}"
+                            statusText = "$modePrefix${parsed.fixQuality.shortBadge} • ${parsed.satellites} sat$ageSuffix"
                         )
                         onFixReceived(parsed)
                     } else if (line.startsWith("$")) {

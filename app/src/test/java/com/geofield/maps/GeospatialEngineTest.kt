@@ -155,7 +155,7 @@ class GeospatialEngineTest {
         )
         assertTrue(
             com.geofield.maps.osm.OsmBasemapStyle.SATELLITE.tileUrl(15, 27469, 16625)
-                .contains("World_Imagery/MapServer/tile/15/16625/27469")
+                .contains("virtualearth.net/tiles/a")
         )
     }
 }

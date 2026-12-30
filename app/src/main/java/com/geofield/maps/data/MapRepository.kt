@@ -278,12 +278,6 @@ class MapRepository(private val context: Context) {
         selectedUtmZone: IndonesiaUtmZone
     ): KmlImportResult {
         val probe = DxfParser.probeCoordinateMode(targetFile)
-        if (probe.isBinaryDxf) {
-            runCatching { targetFile.delete() }
-            throw IllegalArgumentException(
-                "File DXF biner tidak didukung. Simpan ulang sebagai ASCII DXF."
-            )
-        }
 
         val resolvedZone: IndonesiaUtmZone? = when {
             probe.mode != DxfCoordMode.UTM_PROJECTED -> null

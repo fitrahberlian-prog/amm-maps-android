@@ -12,8 +12,8 @@ android {
         applicationId = "com.geofield.maps"
         minSdk = 24
         targetSdk = 35
-        versionCode = 710
-        versionName = "7.1.0"
+        versionCode = 720
+        versionName = "7.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -89,6 +89,9 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
+
+    // OkHttp for real-time WebSocket + HTTPS Grade Control shift collaboration
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
     // Google Play Services Wearable Data Layer for Phone <-> Wear OS integration
     implementation("com.google.android.gms:play-services-wearable:18.2.0")

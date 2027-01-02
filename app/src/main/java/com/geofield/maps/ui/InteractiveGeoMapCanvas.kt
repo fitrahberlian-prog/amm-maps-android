@@ -777,7 +777,11 @@ fun InteractiveGeoMapCanvas(
                         pinDrawSp.y - iconSizePx / 2f - 8f
                     }
                     drawLabelBadge(
-                        text = if (isDraggingThis) "Geser: ${pm.title}" else pm.title,
+                        text = when {
+                            isDraggingThis -> "Geser: ${pm.title}"
+                            pm.collabUpdatedBy.isNotBlank() -> "${pm.title} (${pm.collabUpdatedBy})"
+                            else -> pm.title
+                        },
                         anchorX = pinDrawSp.x,
                         anchorY = labelY,
                         textPaint = labelTextPaint,

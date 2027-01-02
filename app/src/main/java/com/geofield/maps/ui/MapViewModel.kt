@@ -146,7 +146,10 @@ data class MapUiState(
     val restoredPdfPanY: Float = 0f,
     val restoredOsmLat: Double? = null,
     val restoredOsmLon: Double? = null,
-    val restoredOsmZoom: Double? = null
+    val restoredOsmZoom: Double? = null,
+    // v7.2.0 Real-Time Online Shift Grade Control Collaboration
+    val collabConfig: com.geofield.maps.field.CollabConfig = com.geofield.maps.field.CollabConfig(),
+    val collabStatus: com.geofield.maps.field.CollabStatus = com.geofield.maps.field.CollabStatus()
 ) {
     fun visiblePlacemarks(): List<UserPlacemark> {
         val visibleLayerIds = kmlLayers.filter { it.isVisible }.map { it.id }.toSet()
@@ -208,6 +211,12 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     private val ntripClient = com.geofield.maps.location.NtripGnssClient(application) { fix ->
         locationTracker.injectExternalNmeaFix(fix)
     }
+    private val collabManager = com.geofield.maps.field.LiveCollabSyncManager(
+        context = application,
+        onRemoteSnapshot = { points, deletedIds -> applyRemoteCollabSnapshot(points, deletedIds) },
+        onRemotePointUpserted = { point, event -> applyRemoteCollabUpsert(point, event) },
+        onRemotePointDeleted = { pointId, event -> applyRemoteCollabDelete(pointId, event) }
+    )
     private val prefs = application.getSharedPreferences("amm_maps_prefs", Context.MODE_PRIVATE)
     private var lastStakeoutIslandPushMs = 0L
 
@@ -295,7 +304,17 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun observeNtripAndLiveFieldEngines() {
         // 1) Observe Stonex NTRIP / Internal Radio RTK status + speak Fix/Float/Single changes + base change alerts
-        _uiState.update { it.copy(ntripConfig = com.geofield.maps.location.NtripConfig.load(getApplication())) }
+        _uiState.update {
+            it.copy(
+                ntripConfig = com.geofield.maps.location.NtripConfig.load(getApplication()),
+                collabConfig = com.geofield.maps.field.CollabConfig.load(getApplication())
+            )
+        }
+        viewModelScope.launch {
+            collabManager.status.collect { st ->
+                _uiState.update { it.copy(collabStatus = st) }
+            }
+        }
         viewModelScope.launch {
             var lastNotifiedBaseAlert: String? = null
             ntripClient.status.collect { st ->
@@ -552,7 +571,17 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     is PhoneWearEvent.PointAddedFromWatch -> {
                         val active = _uiState.value.activeMap
                         if (active != null && active.id == event.mapId) {
-                            val updated = repository.getPlacemarks(active.id)
+                            var updated = repository.getPlacemarks(active.id)
+                            val cSt = _uiState.value.collabStatus
+                            if (cSt.isActive) {
+                                val newest = updated.maxByOrNull { it.createdAt }
+                                if (newest != null && newest.collabUpdatedBy.isBlank()) {
+                                    val tagged = newest.withCollabAuthor(cSt.userName, cSt.areaName, cSt.roomCode, isNew = true)
+                                    repository.savePlacemark(tagged)
+                                    collabManager.pushUpsert(tagged)
+                                    updated = repository.getPlacemarks(active.id)
+                                }
+                            }
                             _uiState.update { it.copy(placemarks = updated) }
                         }
                         refreshLibrary()
@@ -1269,7 +1298,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             } else null
 
             val sym = AvenzaSymbolCatalog.byId(draft.symbolId)
-            val pm = UserPlacemark(
+            val basePm = UserPlacemark(
                 id = draft.existingId ?: UUID.randomUUID().toString(),
                 mapId = map.id,
                 title = draft.title.trim().ifBlank { "Titik Tanpa Nama" },
@@ -1293,7 +1322,20 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 createdAt = draft.createdAt,
                 updatedAt = now
             )
+            val collabSt = _uiState.value.collabStatus
+            val pm = if (collabSt.isActive) {
+                basePm.withCollabAuthor(
+                    userName = collabSt.userName,
+                    areaName = collabSt.areaName,
+                    roomCode = collabSt.roomCode,
+                    isNew = draft.existingId == null
+                )
+            } else basePm
+
             repository.savePlacemark(pm)
+            if (collabSt.isActive) {
+                collabManager.pushUpsert(pm)
+            }
             val updated = repository.getPlacemarks(map.id)
             _uiState.update { state ->
                 val newRecents = (listOf(sym.id) + state.recentSymbolIds.filterNot { it == sym.id }).take(8)
@@ -1313,6 +1355,9 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         val map = _uiState.value.activeMap ?: return
         viewModelScope.launch {
             repository.deletePlacemark(pm)
+            if (_uiState.value.collabStatus.isActive) {
+                collabManager.pushDelete(pm.id)
+            }
             val updated = repository.getPlacemarks(map.id)
             _uiState.update {
                 it.copy(
@@ -1905,16 +1950,199 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun persistMovedPlacemark(updated: UserPlacemark) {
         viewModelScope.launch {
-            repository.savePlacemark(updated)
-            val list = repository.getPlacemarks(updated.mapId)
+            val now = System.currentTimeMillis()
+            val collabSt = _uiState.value.collabStatus
+            val baseMoved = updated.copy(updatedAt = now)
+            val finalPm = if (collabSt.isActive) {
+                baseMoved.withCollabAuthor(
+                    userName = collabSt.userName,
+                    areaName = collabSt.areaName,
+                    roomCode = collabSt.roomCode,
+                    isNew = false
+                )
+            } else baseMoved
+            repository.savePlacemark(finalPm)
+            if (collabSt.isActive) {
+                collabManager.pushUpsert(finalPm)
+            }
+            val list = repository.getPlacemarks(finalPm.mapId)
             _uiState.update {
                 it.copy(
                     placemarks = list,
-                    selectedPlacemark = if (it.selectedPlacemark?.id == updated.id) updated else it.selectedPlacemark
+                    selectedPlacemark = if (it.selectedPlacemark?.id == finalPm.id) finalPm else it.selectedPlacemark
                 )
             }
             syncActiveMapToWatch()
             emitToast("Posisi pin diperbarui")
+        }
+    }
+
+    // v7.2.0 Real-Time Online Shift Grade Control Collaboration
+    fun joinCollabRoom(config: com.geofield.maps.field.CollabConfig) {
+        val cleanUser = config.userName.trim()
+        val cleanRoom = config.cleanRoomCode
+        if (cleanUser.isBlank() || cleanRoom.isBlank()) {
+            emitToast("Isi Nama User dan Kode Room terlebih dahulu")
+            return
+        }
+        val normalized = config.copy(userName = cleanUser, roomCode = cleanRoom)
+        _uiState.update { it.copy(collabConfig = normalized) }
+        val localPoints = if (normalized.autoSyncLocalOnJoin) {
+            _uiState.value.placemarks.map { pm ->
+                if (pm.collabUpdatedBy.isBlank()) {
+                    pm.withCollabAuthor(cleanUser, normalized.areaName, cleanRoom, isNew = true)
+                } else pm
+            }
+        } else emptyList()
+        collabManager.joinRoom(normalized, localPoints)
+        emitToast("Menghubungkan ke Room $cleanRoom (${normalized.areaName})...")
+    }
+
+    fun leaveCollabRoom() {
+        collabManager.leaveRoom(clearPending = true)
+        emitToast("Keluar dari Room Kolaborasi")
+    }
+
+    fun syncCollabBatchNow() {
+        val st = _uiState.value.collabStatus
+        if (!st.isActive) return
+        val pts = _uiState.value.placemarks.map { pm ->
+            if (pm.collabUpdatedBy.isBlank()) {
+                pm.withCollabAuthor(st.userName, st.areaName, st.roomCode, isNew = true)
+            } else pm
+        }
+        collabManager.pushManualBatchSync(pts)
+        emitToast("Sinkronisasi ${pts.size} titik ke Room ${st.roomCode}...")
+    }
+
+    private fun remoteToLocalPlacemark(
+        remote: com.geofield.maps.field.CollabRemotePoint,
+        map: PdfMapRecord,
+        roomCode: String,
+        existing: UserPlacemark?
+    ): UserPlacemark {
+        val computedPage = if (!map.isOsmMap && map.transform.isGeoreferenced) {
+            map.transform.geoToPage(remote.latitude, remote.longitude)
+        } else null
+        val sym = AvenzaSymbolCatalog.byId(remote.symbolId)
+        val mergedAttrs = remote.attributes.toMutableMap()
+        if (remote.createdBy.isNotBlank()) mergedAttrs["collab_created_by"] = remote.createdBy
+        if (remote.updatedBy.isNotBlank()) mergedAttrs["collab_updated_by"] = remote.updatedBy
+        if (remote.updatedByArea.isNotBlank()) mergedAttrs["collab_updated_by_area"] = remote.updatedByArea
+        if (roomCode.isNotBlank()) mergedAttrs["collab_room_code"] = roomCode
+
+        return UserPlacemark(
+            id = remote.id,
+            mapId = map.id,
+            title = remote.title.ifBlank { "Titik GC" },
+            description = remote.description,
+            category = remote.category.ifBlank { "Grade Control" },
+            colorHex = remote.colorHex.ifBlank { sym.fallbackColorHex },
+            symbolId = sym.id,
+            sourceLayerId = existing?.sourceLayerId,
+            folderPath = remote.folderPath,
+            oreGrade = remote.oreGrade,
+            miningMethod = remote.miningMethod,
+            assayValue = remote.assayValue,
+            attributes = mergedAttrs,
+            latitude = remote.latitude,
+            longitude = remote.longitude,
+            altitude = remote.altitude,
+            pageX = computedPage?.x ?: existing?.pageX,
+            pageY = computedPage?.y ?: existing?.pageY,
+            gpsAccuracyMeters = remote.gpsAccuracyMeters,
+            photoPath = existing?.photoPath,
+            createdAt = if (remote.createdAt > 0L) remote.createdAt else (existing?.createdAt ?: System.currentTimeMillis()),
+            updatedAt = if (remote.updatedAt > 0L) remote.updatedAt else System.currentTimeMillis()
+        )
+    }
+
+    private fun applyRemoteCollabSnapshot(
+        points: List<com.geofield.maps.field.CollabRemotePoint>,
+        deletedIds: Set<String>
+    ) {
+        viewModelScope.launch {
+            val map = _uiState.value.activeMap ?: return@launch
+            val roomCode = _uiState.value.collabStatus.roomCode
+            val existingById = repository.getPlacemarks(map.id).associateBy { it.id }
+            var changed = 0
+
+            for (delId in deletedIds) {
+                val ex = existingById[delId]
+                if (ex != null) {
+                    repository.deletePlacemark(ex)
+                    changed++
+                }
+            }
+            for (pt in points) {
+                val ex = existingById[pt.id]
+                if (ex == null || pt.updatedAt >= ex.updatedAt) {
+                    val mapped = remoteToLocalPlacemark(pt, map, roomCode, ex)
+                    repository.savePlacemark(mapped)
+                    changed++
+                }
+            }
+            if (changed > 0) {
+                val refreshed = repository.getPlacemarks(map.id)
+                _uiState.update { state ->
+                    val selId = state.selectedPlacemark?.id
+                    state.copy(
+                        placemarks = refreshed,
+                        selectedPlacemark = if (selId != null) refreshed.firstOrNull { it.id == selId } else null
+                    )
+                }
+                syncActiveMapToWatch()
+            }
+        }
+    }
+
+    private fun applyRemoteCollabUpsert(
+        point: com.geofield.maps.field.CollabRemotePoint,
+        event: com.geofield.maps.field.CollabActivityItem?
+    ) {
+        viewModelScope.launch {
+            val map = _uiState.value.activeMap ?: return@launch
+            val roomCode = _uiState.value.collabStatus.roomCode
+            val existing = _uiState.value.placemarks.firstOrNull { it.id == point.id }
+            if (existing != null && existing.updatedAt > point.updatedAt) return@launch
+            val mapped = remoteToLocalPlacemark(point, map, roomCode, existing)
+            repository.savePlacemark(mapped)
+            val refreshed = repository.getPlacemarks(map.id)
+            _uiState.update { state ->
+                val selId = state.selectedPlacemark?.id
+                state.copy(
+                    placemarks = refreshed,
+                    selectedPlacemark = if (selId != null) refreshed.firstOrNull { it.id == selId } else null
+                )
+            }
+            syncActiveMapToWatch()
+            if (event != null) {
+                emitToast("Live: ${event.formattedHeadline()}")
+            }
+        }
+    }
+
+    private fun applyRemoteCollabDelete(
+        pointId: String,
+        event: com.geofield.maps.field.CollabActivityItem?
+    ) {
+        viewModelScope.launch {
+            val map = _uiState.value.activeMap ?: return@launch
+            val existing = _uiState.value.placemarks.firstOrNull { it.id == pointId }
+            if (existing != null) {
+                repository.deletePlacemark(existing)
+                val refreshed = repository.getPlacemarks(map.id)
+                _uiState.update { state ->
+                    state.copy(
+                        placemarks = refreshed,
+                        selectedPlacemark = if (state.selectedPlacemark?.id == pointId) null else state.selectedPlacemark
+                    )
+                }
+                syncActiveMapToWatch()
+            }
+            if (event != null) {
+                emitToast("Live: ${event.formattedHeadline()}")
+            }
         }
     }
 
@@ -2006,6 +2234,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         locationTracker.stopTracking()
         compassTracker.stop()
         ntripClient.shutdown()
+        collabManager.shutdown()
         stakeoutVoiceCoach.shutdown()
         liveIslandManager.clearAll()
         com.geofield.maps.field.FieldAlertForegroundService.stop(getApplication())

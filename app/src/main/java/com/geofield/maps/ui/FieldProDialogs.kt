@@ -72,7 +72,15 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import com.geofield.maps.data.KmlLayerRecord
+import com.geofield.maps.field.CollabConfig
+import com.geofield.maps.field.CollabStatus
+import com.geofield.maps.field.DEFAULT_COLLAB_SERVER_URL
 import com.geofield.maps.field.GeofenceAlertState
 import com.geofield.maps.field.HazardZone
 import com.geofield.maps.field.HazardZoneKind
@@ -84,6 +92,8 @@ import com.geofield.maps.location.RtkCorrectionMode
 import com.geofield.maps.location.StonexRadioChannelPreset
 import com.geofield.maps.location.StonexRadioProtocol
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 // MARK: - 1. Klien Stonex Internal Radio / NTRIP & Bluetooth RTK GNSS Dialog
@@ -1334,3 +1344,318 @@ fun UnsafeRadiusDialog(
         confirmButton = { Button(onClick = onDismiss) { Text("Selesai") } }
     )
 }
+
+// MARK: - 3. Kolaborasi Shift Live (Grade Control Multi-User Real-Time)
+
+@Composable
+fun LiveCollabShiftDialog(
+    initialConfig: CollabConfig,
+    status: CollabStatus,
+    onJoinRoom: (CollabConfig) -> Unit,
+    onLeaveRoom: () -> Unit,
+    onManualSync: () -> Unit,
+    onCopied: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    var userName by remember { mutableStateOf(initialConfig.userName) }
+    var areaName by remember { mutableStateOf(initialConfig.areaName.ifBlank { "Barat" }) }
+    var roomCode by remember { mutableStateOf(initialConfig.roomCode) }
+    var serverUrl by remember { mutableStateOf(initialConfig.serverUrl.ifBlank { DEFAULT_COLLAB_SERVER_URL }) }
+    var autoSyncLocal by remember { mutableStateOf(initialConfig.autoSyncLocalOnJoin) }
+    var showServerSettings by remember { mutableStateOf(false) }
+
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(
+                    Icons.Default.Groups,
+                    contentDescription = null,
+                    tint = if (status.isConnected) Color(0xFF16A34A) else MaterialTheme.colorScheme.primary
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Kolaborasi Shift Live", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (status.isConnected) {
+                            "LIVE • ${status.roomCode} (${status.members.size.coerceAtLeast(1)} online)"
+                        } else status.statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (status.isConnected) Color(0xFF16A34A) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 510.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Status banner
+                if (status.isActive) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (status.isConnected) Color(0xFF064E3B) else Color(0xFF78350F),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (status.isConnected) "● LIVE • Room ${status.roomCode}" else "◌ ${status.statusText}",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                if (status.pendingQueueCount > 0) {
+                                    Text(
+                                        text = "Antre: ${status.pendingQueueCount}",
+                                        color = Color(0xFFFDE047),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "User: ${status.userName} (${status.areaName}) • Online: ${status.members.size.coerceAtLeast(1)}",
+                                color = Color(0xFFD1FAE5),
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = userName,
+                    onValueChange = { userName = it },
+                    label = { Text("Nama User / Geologist") },
+                    placeholder = { Text("Contoh: Fitra / Budi") },
+                    singleLine = true,
+                    enabled = !status.isActive,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("Area Split Shift", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CollabConfig.areaPresets.forEach { preset ->
+                        FilterChip(
+                            selected = areaName.equals(preset, ignoreCase = true),
+                            onClick = { if (!status.isActive) areaName = preset },
+                            enabled = !status.isActive,
+                            label = { Text(preset) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = areaName,
+                    onValueChange = { areaName = it },
+                    label = { Text("Nama Area (custom)") },
+                    singleLine = true,
+                    enabled = !status.isActive,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = roomCode,
+                        onValueChange = { roomCode = it.uppercase(Locale.US) },
+                        label = { Text("Kode Room Shift") },
+                        placeholder = { Text("GC-4821") },
+                        singleLine = true,
+                        enabled = !status.isActive,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (!status.isActive) {
+                        OutlinedButton(
+                            onClick = { roomCode = CollabConfig.generateRoomCode() }
+                        ) {
+                            Text("Buat")
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            val code = roomCode.trim().uppercase(Locale.US)
+                            if (code.isNotBlank()) {
+                                clipboard.setText(AnnotatedString(code))
+                                onCopied("Kode Room $code disalin")
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = "Salin Kode")
+                    }
+                }
+
+                if (!status.isActive) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "Bagikan titik di peta ini saat gabung",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(checked = autoSyncLocal, onCheckedChange = { autoSyncLocal = it })
+                    }
+                }
+
+                // Online team members list
+                if (status.isActive && status.members.isNotEmpty()) {
+                    Text(
+                        "Tim Online (${status.members.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        status.members.forEach { m ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer
+                            ) {
+                                Text(
+                                    text = if (m.area.isNotBlank()) "${m.user} • ${m.area}" else m.user,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Real-time activity feed
+                if (status.isActive && status.activity.isNotEmpty()) {
+                    Text(
+                        "Aktivitas Real-Time",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        status.activity.take(8).forEach { act ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = act.formattedHeadline(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = timeFmt.format(Date(act.timestampMs)),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Expandable server setting
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showServerSettings = !showServerSettings }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "Pengaturan Server Sync",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Icon(
+                        if (showServerSettings) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (showServerSettings) {
+                    OutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = { Text("Server URL") },
+                        singleLine = true,
+                        enabled = !status.isActive,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (status.isActive) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onManualSync) {
+                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Sinkron")
+                    }
+                    Button(
+                        onClick = onLeaveRoom,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Text("Keluar")
+                    }
+                }
+            } else {
+                Button(
+                    onClick = {
+                        val finalRoom = roomCode.trim().ifBlank { CollabConfig.generateRoomCode().also { roomCode = it } }
+                        onJoinRoom(
+                            CollabConfig(
+                                userName = userName.trim(),
+                                areaName = areaName.trim().ifBlank { "Barat" },
+                                roomCode = finalRoom,
+                                serverUrl = serverUrl.trim().ifBlank { DEFAULT_COLLAB_SERVER_URL },
+                                autoSyncLocalOnJoin = autoSyncLocal
+                            )
+                        )
+                    },
+                    enabled = userName.isNotBlank()
+                ) {
+                    Text("Gabung / Mulai")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Tutup") }
+        }
+    )
+}
+

@@ -1186,6 +1186,38 @@ fun PlacemarkDetailSheet(
                 }
             }
 
+            // Live Collaboration User Attribution card
+            val authorSummary = placemark.collabAuthorSummary()
+            if (authorSummary.isNotBlank()) {
+                val updatedTimeStr = remember(placemark.updatedAt) {
+                    SimpleDateFormat("HH:mm, dd MMM", Locale.getDefault()).format(Date(placemark.updatedAt))
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Diperbarui oleh: $authorSummary • $updatedTimeStr",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        if (placemark.collabCreatedBy.isNotBlank() && placemark.collabCreatedBy != placemark.collabUpdatedBy) {
+                            Text(
+                                text = "Dibuat pertama oleh: ${placemark.collabCreatedBy}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+                }
+            }
+
             // Mining attributes highlight card (SAP 1/2/3/Low grade, Selective/Non Selective, Assay)
             if (placemark.oreGrade.isNotBlank() || placemark.miningMethod.isNotBlank() || placemark.assayValue.isNotBlank()) {
                 Surface(
@@ -1751,6 +1783,17 @@ fun LayersAndPointsSheet(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary,
                                             fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    val authorInfo = pm.collabAuthorSummary()
+                                    if (authorInfo.isNotBlank()) {
+                                        Text(
+                                            text = "Oleh: $authorInfo",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.tertiary,
+                                            fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )

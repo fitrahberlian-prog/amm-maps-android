@@ -128,6 +128,7 @@ fun MapViewerScreen(
     var showNtripDialog by remember { mutableStateOf(false) }
     var showGeofenceDialog by remember { mutableStateOf(false) }
     var showArStakeoutDialog by remember { mutableStateOf(false) }
+    var showCollabDialog by remember { mutableStateOf(false) }
     var dismissedCompassAlert by remember { mutableStateOf(false) }
     var showCalibrationCoordDialogForPoint by remember { mutableIntStateOf(0) }
     var zoomCommand by remember { mutableStateOf(0 to 1f) }
@@ -393,6 +394,19 @@ fun MapViewerScreen(
                             onDismissRequest = { showMenu = false }
                         ) {
                             DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (state.collabStatus.isActive)
+                                            "Kolaborasi Shift (LIVE • ${state.collabStatus.roomCode})"
+                                        else "Kolaborasi Shift (Live)"
+                                    )
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    showCollabDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Sumber Lokasi") },
                                 onClick = {
                                     showMenu = false
@@ -485,6 +499,43 @@ fun MapViewerScreen(
                                 }
                             )
                         }
+                    }
+                }
+            }
+
+            if (state.collabStatus.isActive) {
+                val cSt = state.collabStatus
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (cSt.isConnected) Color(0xEE065F46) else Color(0xEE92400E),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showCollabDialog = true }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = if (cSt.isConnected) {
+                                "● LIVE • ${cSt.roomCode} • ${cSt.members.size.coerceAtLeast(1)} tim (${cSt.userName}/${cSt.areaName})"
+                            } else {
+                                "◌ ${cSt.roomCode} • Offline${if (cSt.pendingQueueCount > 0) " (Antre ${cSt.pendingQueueCount})" else ""}"
+                            },
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "Detail",
+                            color = Color(0xFFA7F3D0),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
@@ -1725,6 +1776,18 @@ fun MapViewerScreen(
                     viewModel.completeCalibrationPoint2(state.crosshairPagePoint, geo)
                 }
             }
+        )
+    }
+
+    if (showCollabDialog) {
+        LiveCollabShiftDialog(
+            initialConfig = state.collabConfig,
+            status = state.collabStatus,
+            onJoinRoom = { cfg -> viewModel.joinCollabRoom(cfg) },
+            onLeaveRoom = { viewModel.leaveCollabRoom() },
+            onManualSync = { viewModel.syncCollabBatchNow() },
+            onCopied = onShowToast,
+            onDismiss = { showCollabDialog = false }
         )
     }
 }

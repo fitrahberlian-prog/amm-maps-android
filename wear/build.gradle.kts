@@ -13,8 +13,8 @@ android {
         applicationId = "com.geofield.maps"
         minSdk = 26
         targetSdk = 34
-        versionCode = 710
-        versionName = "7.1.0"
+        versionCode = 720
+        versionName = "7.2.0"
     }
 
     signingConfigs {

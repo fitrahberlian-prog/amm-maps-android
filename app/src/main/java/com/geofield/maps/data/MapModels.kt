@@ -44,6 +44,35 @@ data class UserPlacemark(
     val updatedAt: Long
 ) {
     val isImportedFromKmz: Boolean get() = sourceLayerId != null
+    val collabCreatedBy: String get() = attributes["collab_created_by"].orEmpty()
+    val collabUpdatedBy: String get() = attributes["collab_updated_by"].orEmpty()
+    val collabUpdatedByArea: String get() = attributes["collab_updated_by_area"].orEmpty()
+    val collabRoomCode: String get() = attributes["collab_room_code"].orEmpty()
+
+    fun collabAuthorSummary(): String {
+        val u = collabUpdatedBy.ifBlank { collabCreatedBy }
+        if (u.isBlank()) return ""
+        return if (collabUpdatedByArea.isNotBlank()) "$u ($collabUpdatedByArea)" else u
+    }
+
+    fun withCollabAuthor(userName: String, areaName: String, roomCode: String, isNew: Boolean): UserPlacemark {
+        val cleanUser = userName.trim()
+        if (cleanUser.isBlank()) return this
+        val nextAttrs = attributes.toMutableMap()
+        if (isNew || nextAttrs["collab_created_by"].isNullOrBlank()) {
+            nextAttrs["collab_created_by"] = cleanUser
+        }
+        nextAttrs["collab_updated_by"] = cleanUser
+        if (areaName.trim().isNotBlank()) {
+            nextAttrs["collab_updated_by_area"] = areaName.trim()
+        } else {
+            nextAttrs.remove("collab_updated_by_area")
+        }
+        if (roomCode.trim().isNotBlank()) {
+            nextAttrs["collab_room_code"] = roomCode.trim().uppercase()
+        }
+        return copy(attributes = nextAttrs)
+    }
 
     fun miningSummary(): String {
         val parts = mutableListOf<String>()

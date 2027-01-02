@@ -1488,15 +1488,23 @@ fun MapViewerScreen(
         NtripRtkClientDialog(
             initialConfig = state.ntripConfig,
             status = state.ntripStatus,
+            btDiscovery = state.btDiscovery,
             rtkVoiceEnabled = state.rtkVoiceEnabled,
-            pairedBtDevices = remember(showNtripDialog) { viewModel.listPairedBluetoothDevices() },
+            requiredBtPermissions = remember { viewModel.requiredBluetoothPermissions() },
+            onRefreshBtDevices = { viewModel.refreshBluetoothDevices() },
+            onStartBtScan = { viewModel.startBluetoothScan() },
+            onStopBtScan = { viewModel.stopBluetoothScan() },
+            onPairBtDevice = { addr -> viewModel.pairBluetoothDevice(addr) },
             onFetchMountpoints = { host, port, user, pass, ver ->
                 viewModel.fetchNtripMountpoints(host, port, user, pass, ver)
             },
             onToggleRtkVoice = { viewModel.setRtkVoiceEnabled(it) },
             onConnect = { cfg -> viewModel.connectNtripRtk(cfg) },
             onDisconnect = { viewModel.disconnectNtripRtk() },
-            onDismiss = { showNtripDialog = false }
+            onDismiss = {
+                viewModel.stopBluetoothScan()
+                showNtripDialog = false
+            }
         )
     }
 

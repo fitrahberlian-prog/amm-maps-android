@@ -1,12 +1,28 @@
 package com.geofield.maps.location
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Base64
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -25,6 +42,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.sqrt
 
 enum class RtkFixQuality(
@@ -55,6 +73,24 @@ enum class RtkCorrectionMode(val label: String) {
     NTRIP_INTERNET("NTRIP (Internet)"),
     RADIO_BASE_UHF("Radio Base (UHF Offline)")
 }
+
+data class BtDeviceItem(
+    val name: String,
+    val address: String,
+    val isPaired: Boolean,
+    val isBleOnly: Boolean = false,
+    val isLikelyGnss: Boolean = false,
+    val rssi: Int? = null,
+    val bondState: Int = BluetoothDevice.BOND_NONE
+)
+
+data class BtDiscoveryState(
+    val devices: List<BtDeviceItem> = emptyList(),
+    val isScanning: Boolean = false,
+    val isBluetoothEnabled: Boolean = true,
+    val hasPermissions: Boolean = false,
+    val statusMessage: String = "Ketuk 'Cari Perangkat' untuk memindai RTK GNSS"
+)
 
 data class NmeaGnssFix(
     val latitude: Double,
@@ -88,7 +124,7 @@ data class NtripConfig(
     val password: String = "vale1234",
     val ggaIntervalSec: Int = 5,
     val poleHeightMeters: Double = 2.0,
-    val roverTransport: String = "BLUETOOTH", // "BLUETOOTH" (Stonex SPP) or "TCP"
+    val roverTransport: String = "BLUETOOTH", // "BLUETOOTH" (Classic SPP + BLE UART) or "TCP"
     val roverTcpHost: String = "192.168.4.1",
     val roverTcpPort: Int = 9000,
     val bluetoothDeviceAddress: String = "",
@@ -100,6 +136,7 @@ data class NtripClientStatus(
     val isNtripStreaming: Boolean = false,
     val activeCorrectionMode: RtkCorrectionMode = RtkCorrectionMode.NTRIP_INTERNET,
     val rtcmBytesReceived: Long = 0L,
+    val roverBytesReceived: Long = 0L,
     val nmeaSentencesCount: Int = 0,
     val latestFix: NmeaGnssFix? = null,
     val statusText: String = "Belum terhubung",
@@ -108,7 +145,7 @@ data class NtripClientStatus(
 
 /**
  * Pure-Kotlin NMEA-0183 parser supporting GGA, GST, and RMC from Stonex RTK GNSS
- * (S900A, S980A, S990A, S700A, S850A, S580) & standard external RTK GNSS rovers.
+ * (S900A, S980A, S990A, S700A, S850A, S580), CHCNAV, Hi-Target, South, Emlid, Trimble & standard RTK rovers.
  */
 object NmeaParser {
     private var lastLatStd: Float? = null
@@ -119,8 +156,10 @@ object NmeaParser {
 
     fun parseLine(line: String, poleHeightMeters: Double = 0.0): NmeaGnssFix? {
         val trimmed = line.trim()
-        if (!trimmed.startsWith("$")) return null
-        val body = trimmed.substringBefore('*')
+        val dollarIdx = trimmed.indexOf('$')
+        if (dollarIdx < 0) return null
+        val nmea = if (dollarIdx > 0) trimmed.substring(dollarIdx) else trimmed
+        val body = nmea.substringBefore('*')
         val parts = body.split(',')
         if (parts.isEmpty()) return null
         val talkerAndType = parts[0].uppercase(Locale.US)
@@ -193,46 +232,434 @@ object NmeaParser {
 }
 
 /**
- * Built-in Android NTRIP v1/v2 Caster + Stonex Bluetooth SPP / TCP GNSS Rover client.
- * Streams RTCM3 MSM5 corrections from NTRIP caster directly to Stonex rover and reads
- * live NMEA-0183 GGA/GST sentences (with Pole Height correction) into LocationTracker.
+ * Built-in Android NTRIP v1/v2 Caster + Bluetooth Classic SPP / BLE UART / TCP GNSS Rover client.
+ *
+ * v5.4.0 upgrades:
+ * - Full runtime Android 12-15 Bluetooth permission checks & live discovery (Classic + BLE dual-scan).
+ * - In-app pairing (`createBond`) & bond-state updates so RTK rovers can be discovered and picked directly.
+ * - 4-tier Classic RFCOMM SPP fallback (Secure -> Insecure -> Reflection ch 1 Insecure -> Reflection ch 1 Secure)
+ *   plus automatic BLE GATT UART fallback (Nordic NUS / HM-10 / ISSC / u-blox / generic UART).
+ * - Binary-safe NMEA byte stream decoder (handles \r-only lines and mixed RTCM/UBX streams cleanly).
  */
 class NtripGnssClient(
     private val context: Context,
     private val onFixReceived: (NmeaGnssFix) -> Unit
 ) {
+    private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val sppUuid: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+    private val cccdUuid: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+    // Common BLE Serial/UART service & characteristic UUIDs used by RTK GNSS receivers
+    private val knownBleUartNotifyUuids = setOf(
+        "6e400003-b5a3-f393-e0a9-e50e24dcca9e", // Nordic UART TX (notify)
+        "0000ffe1-0000-1000-8000-00805f9b34fb", // HM-10 / TI CC2541 / CHC / South BLE
+        "49535343-1e4d-4bd9-ba61-23c647249616", // Microchip / ISSC Transparent UART TX
+        "2456e1b9-26e2-8f83-e744-f34f01e9d703", // u-blox SPS FIFO
+        "0000fff1-0000-1000-8000-00805f9b34fb"  // Generic GNSS BLE notify
+    )
+    private val knownBleUartWriteUuids = setOf(
+        "6e400002-b5a3-f393-e0a9-e50e24dcca9e", // Nordic UART RX (write)
+        "0000ffe1-0000-1000-8000-00805f9b34fb", // HM-10 bidirectional
+        "49535343-8841-43f4-a8d4-ecbe34729bb3", // Microchip / ISSC Transparent UART RX
+        "2456e1b9-26e2-8f83-e744-f34f01e9d703", // u-blox SPS FIFO
+        "0000fff2-0000-1000-8000-00805f9b34fb"  // Generic GNSS BLE write
+    )
 
     private val _status = MutableStateFlow(NtripClientStatus())
     val status: StateFlow<NtripClientStatus> = _status.asStateFlow()
+
+    private val _btDiscovery = MutableStateFlow(BtDiscoveryState())
+    val btDiscovery: StateFlow<BtDiscoveryState> = _btDiscovery.asStateFlow()
+
+    private val discoveredMap = ConcurrentHashMap<String, BtDeviceItem>()
+    private var btReceiver: BroadcastReceiver? = null
+    private var bleScanCallback: ScanCallback? = null
+    private var scanTimeoutJob: Job? = null
 
     private var roverJob: Job? = null
     private var ntripJob: Job? = null
     @Volatile
     private var roverOutStream: OutputStream? = null
     @Volatile
+    private var activeBleGatt: BluetoothGatt? = null
+    @Volatile
+    private var activeBleWriteChar: BluetoothGattCharacteristic? = null
+    @Volatile
     private var latestGgaForNtrip: String? = null
+    @Volatile
+    private var activeConfigForBle: NtripConfig? = null
 
-    private fun isLikelyStonex(name: String): Boolean {
+    private fun getBluetoothAdapter(): BluetoothAdapter? {
+        val mgr = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        return mgr?.adapter
+    }
+
+    fun hasBluetoothConnectPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    fun hasBluetoothScanPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun requiredBluetoothPermissions(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        }
+    }
+
+    fun isBluetoothEnabled(): Boolean {
+        return runCatching { getBluetoothAdapter()?.isEnabled == true }.getOrDefault(false)
+    }
+
+    private fun isLikelyGnssName(name: String): Boolean {
         val up = name.uppercase(Locale.US)
-        return up.contains("STONEX") || up.contains("S900") || up.contains("S980") ||
-            up.contains("S990") || up.contains("S700") || up.contains("S850") ||
-            up.contains("S580") || up.contains("S3") || up.contains("GNSS")
+        val keywords = listOf(
+            "STONEX", "S900", "S980", "S990", "S700", "S850", "S580", "S3", "S5", "S7", "S8", "S9",
+            "CHC", "I73", "I83", "I90", "I93", "T40", "X91",
+            "SOUTH", "GALAXY", "G1", "G6", "G7", "INNO",
+            "HITARGET", "HI-TARGET", "V30", "V60", "V90", "V200", "IRT",
+            "COMNAV", "SINO", "T300", "N3", "N5",
+            "EMLID", "REACH", "TRIMBLE", "R2", "R8", "R10", "R12", "DA2", "CATALYST",
+            "LEICA", "GS18", "GS16", "FLX", "SOKKIA", "TOPCON", "TERSUS", "OSCAR",
+            "KOLIDA", "FOIF", "UNICORE", "UBLOX", "U-BLOX", "GPS", "GNSS", "RTK", "ROVER", "BASE", "NMEA"
+        )
+        return keywords.any { up.contains(it) }
+    }
+
+    private fun publishDeviceList(isScanning: Boolean, message: String? = null) {
+        val sorted = discoveredMap.values.sortedWith(
+            compareByDescending<BtDeviceItem> { it.isLikelyGnss }
+                .thenByDescending { it.isPaired }
+                .thenByDescending { it.rssi ?: Int.MIN_VALUE }
+                .thenBy { it.name.lowercase(Locale.US) }
+        )
+        val hasPerm = hasBluetoothScanPermission()
+        val btOn = isBluetoothEnabled()
+        val msg = message ?: when {
+            !hasPerm -> "Izin Bluetooth belum diaktifkan — ketuk 'Izinkan Bluetooth'"
+            !btOn -> "Bluetooth HP mati — nyalakan Bluetooth terlebih dahulu"
+            isScanning -> "Memindai perangkat RTK GNSS (${sorted.size} ditemukan)..."
+            sorted.isEmpty() -> "Belum ada perangkat ditemukan. Pastikan RTK menyala lalu ketuk 'Cari Perangkat'."
+            else -> "${sorted.size} perangkat siap dipilih (RTK GNSS di urutan atas)"
+        }
+        _btDiscovery.value = BtDiscoveryState(
+            devices = sorted,
+            isScanning = isScanning,
+            isBluetoothEnabled = btOn,
+            hasPermissions = hasPerm,
+            statusMessage = msg
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    fun refreshPairedBluetoothDevices(): List<BtDeviceItem> {
+        val adapter = getBluetoothAdapter()
+        if (adapter == null) {
+            _btDiscovery.value = BtDiscoveryState(
+                devices = emptyList(),
+                isScanning = false,
+                isBluetoothEnabled = false,
+                hasPermissions = false,
+                statusMessage = "Perangkat ini tidak mendukung Bluetooth"
+            )
+            return emptyList()
+        }
+
+        if (!hasBluetoothConnectPermission()) {
+            publishDeviceList(
+                isScanning = false,
+                message = "Izin Bluetooth (Perangkat Terdekat) belum diberikan. Ketuk 'Izinkan Bluetooth'."
+            )
+            return emptyList()
+        }
+
+        if (!adapter.isEnabled) {
+            publishDeviceList(
+                isScanning = false,
+                message = "Bluetooth HP sedang mati. Ketuk 'Nyalakan Bluetooth'."
+            )
+            return emptyList()
+        }
+
+        runCatching {
+            val bonded = adapter.bondedDevices.orEmpty()
+            // Update paired status on existing entries and insert all bonded devices
+            val bondedAddrs = bonded.map { it.address }.toSet()
+            discoveredMap.entries.forEach { (addr, item) ->
+                if (item.isPaired && addr !in bondedAddrs) {
+                    discoveredMap[addr] = item.copy(isPaired = false, bondState = BluetoothDevice.BOND_NONE)
+                }
+            }
+            bonded.forEach { dev ->
+                val rawName = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
+                val label = rawName.ifBlank { "Bluetooth (${dev.address.takeLast(5)})" }
+                val isBleOnly = runCatching { dev.type == BluetoothDevice.DEVICE_TYPE_LE }.getOrDefault(false)
+                val prev = discoveredMap[dev.address]
+                discoveredMap[dev.address] = BtDeviceItem(
+                    name = if (rawName.isNotBlank()) rawName else (prev?.name ?: label),
+                    address = dev.address,
+                    isPaired = true,
+                    isBleOnly = isBleOnly,
+                    isLikelyGnss = isLikelyGnssName(label),
+                    rssi = prev?.rssi,
+                    bondState = BluetoothDevice.BOND_BONDED
+                )
+            }
+        }
+
+        publishDeviceList(isScanning = _btDiscovery.value.isScanning)
+        return _btDiscovery.value.devices
     }
 
     @SuppressLint("MissingPermission")
     fun listPairedBluetoothDevices(): List<Pair<String, String>> {
+        return refreshPairedBluetoothDevices().map { it.name to it.address }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startBluetoothScan() {
+        stopBluetoothScan(keepList = true)
+        val adapter = getBluetoothAdapter()
+        if (adapter == null) {
+            publishDeviceList(false, "Perangkat ini tidak memiliki modul Bluetooth")
+            return
+        }
+        if (!hasBluetoothScanPermission()) {
+            publishDeviceList(false, "Izin Bluetooth belum diberikan — ketuk 'Izinkan Bluetooth'")
+            return
+        }
+        if (!adapter.isEnabled) {
+            publishDeviceList(false, "Bluetooth HP mati — nyalakan Bluetooth terlebih dahulu")
+            return
+        }
+
+        // Load all paired devices immediately first
+        refreshPairedBluetoothDevices()
+
+        // 1. Register BroadcastReceiver for Classic Bluetooth Discovery & Pairing state changes
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent == null) return
+                when (intent.action) {
+                    BluetoothDevice.ACTION_FOUND -> {
+                        val dev = extractBluetoothDevice(intent) ?: return
+                        val rssiShort = intent.getShortExtra(BluetoothDevice.EXTRA_RSSI, Short.MIN_VALUE)
+                        val rssi = if (rssiShort != Short.MIN_VALUE) rssiShort.toInt() else null
+                        upsertDiscoveredDevice(dev, rssi = rssi, fromBle = false)
+                        publishDeviceList(isScanning = true)
+                    }
+                    BluetoothDevice.ACTION_NAME_CHANGED -> {
+                        val dev = extractBluetoothDevice(intent) ?: return
+                        upsertDiscoveredDevice(dev, rssi = null, fromBle = false)
+                        publishDeviceList(isScanning = _btDiscovery.value.isScanning)
+                    }
+                    BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
+                        val dev = extractBluetoothDevice(intent) ?: return
+                        upsertDiscoveredDevice(dev, rssi = null, fromBle = false)
+                        val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
+                        val msg = when (bondState) {
+                            BluetoothDevice.BOND_BONDING -> "Memasangkan ${runCatching { dev.name }.getOrNull() ?: dev.address}..."
+                            BluetoothDevice.BOND_BONDED -> "Berhasil dipasangkan: ${runCatching { dev.name }.getOrNull() ?: dev.address}"
+                            else -> null
+                        }
+                        publishDeviceList(isScanning = _btDiscovery.value.isScanning, message = msg)
+                    }
+                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> {
+                        // Keep BLE running briefly if active, or finalize if timeout reached
+                        if (bleScanCallback == null) {
+                            publishDeviceList(isScanning = false)
+                        }
+                    }
+                }
+            }
+        }
+        btReceiver = receiver
+        val filter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_NAME_CHANGED)
+            addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(appContext, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        }
+
+        // Start Classic Discovery (essential for Stonex S900A/S980A/S990A, CHCNAV, South, Hi-Target, Trimble)
+        val classicStarted = runCatching {
+            if (adapter.isDiscovering) adapter.cancelDiscovery()
+            adapter.startDiscovery()
+        }.getOrDefault(false)
+
+        // 2. Also start BLE scan in parallel (for modern Dual-Mode & BLE RTK rovers like Emlid/u-blox/Stonex BLE)
+        val bleScanner = runCatching { adapter.bluetoothLeScanner }.getOrNull()
+        if (bleScanner != null) {
+            val cb = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                    val dev = result?.device ?: return
+                    val advName = result.scanRecord?.deviceName?.trim().orEmpty()
+                    val devName = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
+                    val bestName = devName.ifBlank { advName }
+                    // Ignore completely unnamed generic BLE clutter unless already known or GNSS
+                    if (bestName.isBlank() && !discoveredMap.containsKey(dev.address)) return
+                    upsertDiscoveredDevice(dev, rssi = result.rssi, fromBle = true, explicitName = bestName)
+                    publishDeviceList(isScanning = true)
+                }
+
+                override fun onBatchScanResults(results: MutableList<ScanResult>?) {
+                    var changed = false
+                    results?.forEach { res ->
+                        val dev = res.device ?: return@forEach
+                        val advName = res.scanRecord?.deviceName?.trim().orEmpty()
+                        val devName = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
+                        val bestName = devName.ifBlank { advName }
+                        if (bestName.isNotBlank() || discoveredMap.containsKey(dev.address)) {
+                            upsertDiscoveredDevice(dev, rssi = res.rssi, fromBle = true, explicitName = bestName)
+                            changed = true
+                        }
+                    }
+                    if (changed) publishDeviceList(isScanning = true)
+                }
+            }
+            bleScanCallback = cb
+            runCatching {
+                val settings = ScanSettings.Builder()
+                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .build()
+                bleScanner.startScan(null, settings, cb)
+            }
+        }
+
+        val startMsg = if (classicStarted || bleScanCallback != null) {
+            "Memindai Bluetooth Classic & BLE RTK GNSS..."
+        } else {
+            "Gagal memulai scan Bluetooth — pastikan Lokasi/GPS HP & Bluetooth aktif"
+        }
+        publishDeviceList(isScanning = classicStarted || bleScanCallback != null, message = startMsg)
+
+        // Auto-stop scan after 14 seconds to conserve battery and keep Bluetooth radio ready for SPP connect
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = scope.launch {
+            delay(14_000L)
+            stopBluetoothScan(keepList = true)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopBluetoothScan(keepList: Boolean = true) {
+        scanTimeoutJob?.cancel()
+        scanTimeoutJob = null
+
+        val adapter = getBluetoothAdapter()
+        runCatching {
+            if (hasBluetoothScanPermission() && adapter?.isDiscovering == true) {
+                adapter.cancelDiscovery()
+            }
+        }
+        bleScanCallback?.let { cb ->
+            runCatching {
+                if (hasBluetoothScanPermission()) {
+                    adapter?.bluetoothLeScanner?.stopScan(cb)
+                }
+            }
+        }
+        bleScanCallback = null
+
+        btReceiver?.let { rcv ->
+            runCatching { appContext.unregisterReceiver(rcv) }
+        }
+        btReceiver = null
+
+        if (!keepList) discoveredMap.clear()
+        publishDeviceList(isScanning = false)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun pairBluetoothDevice(address: String): Boolean {
+        if (!hasBluetoothConnectPermission()) return false
+        val adapter = getBluetoothAdapter() ?: return false
         return runCatching {
-            val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val adapter: BluetoothAdapter? = mgr?.adapter
-            adapter?.bondedDevices?.map { dev: BluetoothDevice ->
-                (dev.name ?: "Bluetooth GNSS") to dev.address
-            }?.sortedWith(
-                compareByDescending<Pair<String, String>> { isLikelyStonex(it.first) }
-                    .thenBy { it.first }
-            ) ?: emptyList()
-        }.getOrDefault(emptyList())
+            if (hasBluetoothScanPermission() && adapter.isDiscovering) adapter.cancelDiscovery()
+            val dev = adapter.getRemoteDevice(address)
+            if (dev.bondState == BluetoothDevice.BOND_BONDED) {
+                upsertDiscoveredDevice(dev, rssi = null, fromBle = false)
+                publishDeviceList(isScanning = _btDiscovery.value.isScanning, message = "Perangkat sudah terpasang")
+                true
+            } else {
+                publishDeviceList(
+                    isScanning = _btDiscovery.value.isScanning,
+                    message = "Meminta pemasangan (pairing) ke ${dev.name ?: address}..."
+                )
+                dev.createBond()
+            }
+        }.getOrDefault(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun upsertDiscoveredDevice(
+        dev: BluetoothDevice,
+        rssi: Int?,
+        fromBle: Boolean,
+        explicitName: String = ""
+    ) {
+        val addr = dev.address ?: return
+        val sysName = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
+        val prev = discoveredMap[addr]
+        val chosenName = when {
+            explicitName.isNotBlank() -> explicitName
+            sysName.isNotBlank() -> sysName
+            prev != null && !prev.name.startsWith("Perangkat ") -> prev.name
+            else -> "Perangkat (${addr.takeLast(5)})"
+        }
+        val bondState = runCatching { dev.bondState }.getOrDefault(prev?.bondState ?: BluetoothDevice.BOND_NONE)
+        val isPaired = bondState == BluetoothDevice.BOND_BONDED
+        val devType = runCatching { dev.type }.getOrDefault(BluetoothDevice.DEVICE_TYPE_UNKNOWN)
+        val isBleOnly = when {
+            !fromBle -> false // Seen via Classic inquiry -> definitely supports Classic SPP
+            devType == BluetoothDevice.DEVICE_TYPE_CLASSIC || devType == BluetoothDevice.DEVICE_TYPE_DUAL -> false
+            prev != null && !prev.isBleOnly -> false
+            else -> devType == BluetoothDevice.DEVICE_TYPE_LE || fromBle
+        }
+
+        discoveredMap[addr] = BtDeviceItem(
+            name = chosenName,
+            address = addr,
+            isPaired = isPaired,
+            isBleOnly = isBleOnly,
+            isLikelyGnss = isLikelyGnssName(chosenName),
+            rssi = rssi ?: prev?.rssi,
+            bondState = bondState
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun extractBluetoothDevice(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
     }
 
     /**
@@ -260,7 +687,7 @@ class NtripGnssClient(
                     append(if (isV2) "GET / HTTP/1.1\r\n" else "GET / HTTP/1.0\r\n")
                     append("Host: ${host.trim()}:$port\r\n")
                     if (isV2) append("Ntrip-Version: Ntrip/2.0\r\n")
-                    append("User-Agent: NTRIP AMM-Maps/5.1\r\n")
+                    append("User-Agent: NTRIP AMM-Maps/5.4\r\n")
                     append("Accept: */*\r\n")
                     append("Connection: close\r\n")
                     append(authHeader)
@@ -289,90 +716,427 @@ class NtripGnssClient(
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun connect(config: NtripConfig) {
         disconnect()
+        stopBluetoothScan(keepList = true)
+
+        if (config.roverTransport == "BLUETOOTH") {
+            if (!hasBluetoothConnectPermission()) {
+                _status.value = NtripClientStatus(
+                    isConnected = false,
+                    statusText = "Izin Bluetooth belum diberikan — izinkan Bluetooth dulu"
+                )
+                return
+            }
+            if (!isBluetoothEnabled()) {
+                _status.value = NtripClientStatus(
+                    isConnected = false,
+                    statusText = "Bluetooth HP mati — nyalakan Bluetooth dulu"
+                )
+                return
+            }
+            if (config.bluetoothDeviceAddress.isBlank()) {
+                _status.value = NtripClientStatus(
+                    isConnected = false,
+                    statusText = "Pilih perangkat Bluetooth RTK terlebih dahulu"
+                )
+                return
+            }
+        }
+
         _status.value = NtripClientStatus(
             isConnected = false,
-            statusText = "Menghubungkan rover..."
+            activeCorrectionMode = config.correctionMode,
+            statusText = "Menghubungkan ke ${config.bluetoothDeviceName.ifBlank { config.roverTcpHost }}..."
         )
 
         roverJob = scope.launch {
             var btSocket: BluetoothSocket? = null
             var tcpSocket: Socket? = null
             try {
-                val inputStream = if (config.roverTransport == "BLUETOOTH" && config.bluetoothDeviceAddress.isNotBlank()) {
-                    @SuppressLint("MissingPermission")
-                    val mgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-                    val dev = mgr?.adapter?.getRemoteDevice(config.bluetoothDeviceAddress)
-                        ?: throw IllegalStateException("Perangkat Bluetooth tidak ditemukan")
-                    @SuppressLint("MissingPermission")
-                    val sock = try {
-                        dev.createRfcommSocketToServiceRecord(sppUuid).also { it.connect() }
-                    } catch (_: Exception) {
-                        // Insecure RFCOMM fallback often required by Stonex S900A/S980A/S990A boards
-                        dev.createInsecureRfcommSocketToServiceRecord(sppUuid).also { it.connect() }
+                if (config.roverTransport == "BLUETOOTH") {
+                    val adapter = getBluetoothAdapter()
+                        ?: throw IllegalStateException("Adapter Bluetooth tidak tersedia")
+                    runCatching {
+                        if (hasBluetoothScanPermission() && adapter.isDiscovering) {
+                            adapter.cancelDiscovery()
+                            delay(250L)
+                        }
                     }
-                    btSocket = sock
-                    roverOutStream = sock.outputStream
-                    sock.inputStream
+
+                    val dev = adapter.getRemoteDevice(config.bluetoothDeviceAddress.trim())
+                    val discoveredItem = discoveredMap[dev.address]
+                    val preferBle = (discoveredItem?.isBleOnly == true) ||
+                        (runCatching { dev.type == BluetoothDevice.DEVICE_TYPE_LE }.getOrDefault(false))
+
+                    var classicConnected: BluetoothSocket? = null
+                    if (!preferBle) {
+                        classicConnected = openClassicSppSocketWithFallbacks(dev)
+                    }
+
+                    if (classicConnected != null) {
+                        btSocket = classicConnected
+                        roverOutStream = classicConnected.outputStream
+                        runStreamLoop(classicConnected.inputStream, config)
+                    } else {
+                        // Automatic BLE GATT UART fallback for BLE-only or dual-mode GNSS rovers
+                        _status.value = _status.value.copy(statusText = "Mencoba koneksi BLE UART GNSS...")
+                        val bleOk = connectBleUartRover(dev, config)
+                        if (!bleOk) {
+                            throw IllegalStateException(
+                                "Gagal terhubung ke ${config.bluetoothDeviceName.ifBlank { dev.address }}. " +
+                                    "Pastikan RTK menyala, sudah terpasang (paired), & tidak dipakai aplikasi lain."
+                            )
+                        }
+                        // Keep coroutine alive while BLE GATT is connected
+                        while (isActive && activeBleGatt != null) {
+                            delay(500L)
+                        }
+                    }
                 } else {
                     val sock = Socket()
                     sock.connect(InetSocketAddress(config.roverTcpHost.trim(), config.roverTcpPort), 8000)
-                    sock.soTimeout = 12000
+                    sock.soTimeout = 15000
                     tcpSocket = sock
                     roverOutStream = sock.getOutputStream()
-                    sock.getInputStream()
+                    runStreamLoop(sock.getInputStream(), config)
+                }
+            } catch (e: Exception) {
+                if (isActive) {
+                    _status.value = _status.value.copy(
+                        isConnected = false,
+                        isNtripStreaming = false,
+                        statusText = "Terputus: ${e.message ?: "gagal koneksi"}"
+                    )
+                }
+            } finally {
+                roverOutStream = null
+                closeBleGatt()
+                runCatching { btSocket?.close() }
+                runCatching { tcpSocket?.close() }
+            }
+        }
+    }
+
+    /**
+     * 4-tier Classic Bluetooth SPP connection strategy for maximum compatibility across
+     * Stonex, CHCNAV, Hi-Target, South, ComNav, Trimble, and Android 12-15 / Xiaomi HyperOS / Samsung.
+     */
+    @SuppressLint("MissingPermission")
+    private fun openClassicSppSocketWithFallbacks(dev: BluetoothDevice): BluetoothSocket? {
+        val strategies: List<Pair<String, () -> BluetoothSocket>> = listOf(
+            "SPP Secure" to { dev.createRfcommSocketToServiceRecord(sppUuid) },
+            "SPP Insecure" to { dev.createInsecureRfcommSocketToServiceRecord(sppUuid) },
+            "RFCOMM Ch.1 Insecure" to {
+                val m = dev.javaClass.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                m.invoke(dev, 1) as BluetoothSocket
+            },
+            "RFCOMM Ch.1 Secure" to {
+                val m = dev.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                m.invoke(dev, 1) as BluetoothSocket
+            }
+        )
+
+        for ((label, creator) in strategies) {
+            var sock: BluetoothSocket? = null
+            try {
+                _status.value = _status.value.copy(statusText = "Menghubungkan Bluetooth ($label)...")
+                sock = creator()
+                sock.connect()
+                if (sock.isConnected) return sock
+            } catch (_: Exception) {
+                runCatching { sock?.close() }
+            }
+        }
+        return null
+    }
+
+    private suspend fun runStreamLoop(inputStream: java.io.InputStream, config: NtripConfig) {
+        val isRadioBase = config.correctionMode == RtkCorrectionMode.RADIO_BASE_UHF
+        _status.value = _status.value.copy(
+            isConnected = true,
+            activeCorrectionMode = config.correctionMode,
+            statusText = if (isRadioBase) "Radio Base UHF • Menunggu NMEA..." else "Terhubung • Menunggu NMEA..."
+        )
+
+        if (!isRadioBase && config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
+            startNtripStream(config)
+        }
+
+        // Binary-safe byte stream reader (handles \r, \n, \r\n, and mixed RTCM/binary packets cleanly)
+        val rawBuf = ByteArray(2048)
+        val lineBuilder = StringBuilder(256)
+        var totalRxBytes = 0L
+        var lastNmeaTime = System.currentTimeMillis()
+
+        while (roverJob?.isActive == true) {
+            val n = inputStream.read(rawBuf)
+            if (n < 0) break
+            if (n == 0) continue
+            totalRxBytes += n
+
+            for (i in 0 until n) {
+                val c = (rawBuf[i].toInt() and 0xFF).toChar()
+                if (c == '\r' || c == '\n') {
+                    if (lineBuilder.isNotEmpty()) {
+                        val sentence = lineBuilder.toString()
+                        lineBuilder.setLength(0)
+                        if (sentence.contains('$')) {
+                            lastNmeaTime = System.currentTimeMillis()
+                            processIncomingNmeaLine(sentence, config, totalRxBytes)
+                        }
+                    }
+                } else if (c == '$') {
+                    // Start of a new NMEA sentence even if previous line lacked newline
+                    if (lineBuilder.isNotEmpty()) {
+                        val prev = lineBuilder.toString()
+                        if (prev.startsWith("$")) {
+                            lastNmeaTime = System.currentTimeMillis()
+                            processIncomingNmeaLine(prev, config, totalRxBytes)
+                        }
+                        lineBuilder.setLength(0)
+                    }
+                    lineBuilder.append(c)
+                } else if (lineBuilder.isNotEmpty() && lineBuilder.length < 220 && c.code in 32..126) {
+                    lineBuilder.append(c)
+                }
+            }
+
+            // Show live raw byte counter even before first GGA arrives so user knows Bluetooth link is alive
+            val cur = _status.value
+            if (cur.nmeaSentencesCount == 0 && totalRxBytes > 0) {
+                val elapsed = System.currentTimeMillis() - lastNmeaTime
+                val hint = if (elapsed > 6000L) {
+                    "BT aktif (${totalRxBytes} B) • Aktifkan output NMEA GGA di rover"
+                } else {
+                    "Terhubung (${totalRxBytes} B masuk) • Membaca NMEA..."
+                }
+                _status.value = cur.copy(
+                    isConnected = true,
+                    roverBytesReceived = totalRxBytes,
+                    statusText = hint
+                )
+            }
+        }
+    }
+
+    private fun processIncomingNmeaLine(line: String, config: NtripConfig, totalRxBytes: Long) {
+        val trimmed = line.trim()
+        val dollar = trimmed.indexOf('$')
+        if (dollar < 0) return
+        val clean = trimmed.substring(dollar)
+        val isRadioBase = config.correctionMode == RtkCorrectionMode.RADIO_BASE_UHF
+
+        if (clean.contains("GGA", ignoreCase = true)) {
+            latestGgaForNtrip = clean
+        }
+        val parsed = NmeaParser.parseLine(clean, poleHeightMeters = config.poleHeightMeters)
+        val cur = _status.value
+        if (parsed != null) {
+            val ageSuffix = parsed.diffAgeSeconds?.let { String.format(Locale.US, " • Age %.1fs", it) } ?: ""
+            val modePrefix = if (isRadioBase) "UHF " else ""
+            _status.value = cur.copy(
+                isConnected = true,
+                activeCorrectionMode = config.correctionMode,
+                roverBytesReceived = totalRxBytes,
+                nmeaSentencesCount = cur.nmeaSentencesCount + 1,
+                latestFix = parsed,
+                lastRawNmea = clean.take(80),
+                statusText = "$modePrefix${parsed.fixQuality.shortBadge} • ${parsed.satellites} sat$ageSuffix"
+            )
+            onFixReceived(parsed)
+        } else {
+            _status.value = cur.copy(
+                isConnected = true,
+                roverBytesReceived = totalRxBytes,
+                nmeaSentencesCount = cur.nmeaSentencesCount + 1,
+                lastRawNmea = clean.take(80)
+            )
+        }
+    }
+
+    // MARK: - BLE GATT UART Client for BLE RTK GNSS Receivers
+
+    @SuppressLint("MissingPermission")
+    private suspend fun connectBleUartRover(dev: BluetoothDevice, config: NtripConfig): Boolean {
+        val ready = CompletableDeferred<Boolean>()
+        val lineBuf = StringBuilder(256)
+        var rxTotal = 0L
+        activeConfigForBle = config
+
+        val gattCallback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                    activeBleGatt = gatt
+                    runCatching { gatt.requestMtu(247) }
+                    gatt.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    if (!ready.isCompleted) ready.complete(false)
+                    closeBleGatt()
+                    _status.value = _status.value.copy(
+                        isConnected = false,
+                        isNtripStreaming = false,
+                        statusText = "Koneksi BLE RTK terputus"
+                    )
+                }
+            }
+
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    if (!ready.isCompleted) ready.complete(false)
+                    return
+                }
+                var notifyChar: BluetoothGattCharacteristic? = null
+                var writeChar: BluetoothGattCharacteristic? = null
+
+                for (svc in gatt.services.orEmpty()) {
+                    for (ch in svc.characteristics.orEmpty()) {
+                        val u = ch.uuid.toString().lowercase(Locale.US)
+                        val props = ch.properties
+                        val canNotify = (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
+                            (props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+                        val canWrite = (props and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ||
+                            (props and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+
+                        if (canNotify && (u in knownBleUartNotifyUuids || notifyChar == null)) {
+                            if (notifyChar == null || u in knownBleUartNotifyUuids) notifyChar = ch
+                        }
+                        if (canWrite && (u in knownBleUartWriteUuids || writeChar == null)) {
+                            if (writeChar == null || u in knownBleUartWriteUuids) writeChar = ch
+                        }
+                    }
+                }
+
+                if (notifyChar == null) {
+                    if (!ready.isCompleted) ready.complete(false)
+                    return
+                }
+
+                activeBleWriteChar = writeChar
+                gatt.setCharacteristicNotification(notifyChar, true)
+                val desc = notifyChar.getDescriptor(cccdUuid)
+                if (desc != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeDescriptor(desc, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        @Suppress("DEPRECATION")
+                        gatt.writeDescriptor(desc)
+                    }
                 }
 
                 val isRadioBase = config.correctionMode == RtkCorrectionMode.RADIO_BASE_UHF
                 _status.value = _status.value.copy(
                     isConnected = true,
                     activeCorrectionMode = config.correctionMode,
-                    statusText = if (isRadioBase) "Radio Base UHF • Membaca NMEA" else "Terhubung • Membaca NMEA"
+                    statusText = if (isRadioBase) "BLE UHF • Membaca NMEA..." else "BLE Terhubung • Membaca NMEA..."
                 )
-
                 if (!isRadioBase && config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
                     startNtripStream(config)
                 }
+                if (!ready.isCompleted) ready.complete(true)
+            }
 
-                val reader = BufferedReader(InputStreamReader(inputStream, Charsets.US_ASCII))
-                while (isActive) {
-                    val line = reader.readLine() ?: break
-                    if (line.contains("GGA", ignoreCase = true) && line.startsWith("$")) {
-                        latestGgaForNtrip = line.trim()
-                    }
-                    val parsed = NmeaParser.parseLine(line, poleHeightMeters = config.poleHeightMeters)
-                    val cur = _status.value
-                    if (parsed != null) {
-                        val ageSuffix = parsed.diffAgeSeconds?.let { String.format(Locale.US, " • Age %.1fs", it) } ?: ""
-                        val modePrefix = if (isRadioBase) "UHF " else ""
-                        _status.value = cur.copy(
-                            isConnected = true,
-                            activeCorrectionMode = config.correctionMode,
-                            nmeaSentencesCount = cur.nmeaSentencesCount + 1,
-                            latestFix = parsed,
-                            lastRawNmea = line.take(80),
-                            statusText = "$modePrefix${parsed.fixQuality.shortBadge} • ${parsed.satellites} sat$ageSuffix"
-                        )
-                        onFixReceived(parsed)
-                    } else if (line.startsWith("$")) {
-                        _status.value = cur.copy(
-                            nmeaSentencesCount = cur.nmeaSentencesCount + 1,
-                            lastRawNmea = line.take(80)
-                        )
+            override fun onCharacteristicChanged(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic,
+                value: ByteArray
+            ) {
+                handleBleChunk(value)
+            }
+
+            @Deprecated("Deprecated in API 33")
+            override fun onCharacteristicChanged(
+                gatt: BluetoothGatt,
+                characteristic: BluetoothGattCharacteristic
+            ) {
+                @Suppress("DEPRECATION")
+                val bytes = characteristic.value ?: return
+                handleBleChunk(bytes)
+            }
+
+            private fun handleBleChunk(bytes: ByteArray) {
+                val cfg = activeConfigForBle ?: return
+                rxTotal += bytes.size
+                for (b in bytes) {
+                    val c = (b.toInt() and 0xFF).toChar()
+                    if (c == '\r' || c == '\n') {
+                        if (lineBuf.isNotEmpty()) {
+                            val line = lineBuf.toString()
+                            lineBuf.setLength(0)
+                            if (line.contains('$')) {
+                                processIncomingNmeaLine(line, cfg, rxTotal)
+                            }
+                        }
+                    } else if (c == '$') {
+                        if (lineBuf.isNotEmpty() && lineBuf.startsWith("$")) {
+                            processIncomingNmeaLine(lineBuf.toString(), cfg, rxTotal)
+                        }
+                        lineBuf.setLength(0)
+                        lineBuf.append(c)
+                    } else if (lineBuf.isNotEmpty() && lineBuf.length < 220 && c.code in 32..126) {
+                        lineBuf.append(c)
                     }
                 }
-            } catch (e: Exception) {
-                _status.value = _status.value.copy(
-                    isConnected = false,
-                    isNtripStreaming = false,
-                    statusText = "Terputus: ${e.message ?: "gagal koneksi"}"
-                )
-            } finally {
-                roverOutStream = null
-                runCatching { btSocket?.close() }
-                runCatching { tcpSocket?.close() }
             }
+        }
+
+        val gatt = dev.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        activeBleGatt = gatt
+        return withTimeoutOrNull(10_000L) { ready.await() } == true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeBytesToRover(buf: ByteArray, offset: Int, length: Int) {
+        val stream = roverOutStream
+        if (stream != null) {
+            runCatching {
+                stream.write(buf, offset, length)
+                stream.flush()
+            }
+            return
+        }
+        val gatt = activeBleGatt
+        val ch = activeBleWriteChar
+        if (gatt != null && ch != null) {
+            // Chunk writes to 20-180 byte MTU slices for BLE UART compatibility
+            val chunkSize = 120
+            var pos = offset
+            val end = offset + length
+            while (pos < end) {
+                val sliceLen = minOf(chunkSize, end - pos)
+                val slice = buf.copyOfRange(pos, pos + sliceLen)
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        } else {
+                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        }
+                        gatt.writeCharacteristic(ch, slice, writeType)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        ch.value = slice
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(ch)
+                    }
+                }
+                pos += sliceLen
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeBleGatt() {
+        val g = activeBleGatt
+        activeBleGatt = null
+        activeBleWriteChar = null
+        activeConfigForBle = null
+        if (g != null) {
+            runCatching { g.disconnect() }
+            runCatching { g.close() }
         }
     }
 
@@ -397,7 +1161,7 @@ class NtripGnssClient(
                     append(if (isV2) "GET /$mount HTTP/1.1\r\n" else "GET /$mount HTTP/1.0\r\n")
                     append("Host: ${config.host.trim()}:${config.port}\r\n")
                     if (isV2) append("Ntrip-Version: Ntrip/2.0\r\n")
-                    append("User-Agent: NTRIP AMM-Maps/5.1\r\n")
+                    append("User-Agent: NTRIP AMM-Maps/5.4\r\n")
                     append("Accept: */*\r\n")
                     append("Connection: close\r\n")
                     append(authHeader)
@@ -433,20 +1197,14 @@ class NtripGnssClient(
                             val bodyIdx = txt.indexOf("\r\n\r\n")
                             if (bodyIdx >= 0 && bodyIdx + 4 < n) {
                                 val rem = n - (bodyIdx + 4)
-                                runCatching {
-                                    roverOutStream?.write(buf, bodyIdx + 4, rem)
-                                    roverOutStream?.flush()
-                                }
+                                writeBytesToRover(buf, bodyIdx + 4, rem)
                                 totalBytes += rem
                             }
                         } else {
                             throw IllegalStateException("NTRIP ditolak: ${txt.lines().firstOrNull().orEmpty()}")
                         }
                     } else {
-                        runCatching {
-                            roverOutStream?.write(buf, 0, n)
-                            roverOutStream?.flush()
-                        }
+                        writeBytesToRover(buf, 0, n)
                         totalBytes += n
                         _status.value = _status.value.copy(
                             isNtripStreaming = true,
@@ -472,10 +1230,16 @@ class NtripGnssClient(
         ntripJob = null
         roverJob = null
         roverOutStream = null
+        closeBleGatt()
         _status.value = NtripClientStatus(
             isConnected = false,
             isNtripStreaming = false,
             statusText = "Terputus"
         )
+    }
+
+    fun shutdown() {
+        stopBluetoothScan(keepList = false)
+        disconnect()
     }
 }

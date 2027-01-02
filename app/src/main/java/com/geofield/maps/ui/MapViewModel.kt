@@ -124,6 +124,7 @@ data class MapUiState(
     val unsafeRadiusMuted: Boolean = false,
     val ntripConfig: com.geofield.maps.location.NtripConfig = com.geofield.maps.location.NtripConfig(),
     val ntripStatus: com.geofield.maps.location.NtripClientStatus = com.geofield.maps.location.NtripClientStatus(),
+    val btDiscovery: com.geofield.maps.location.BtDiscoveryState = com.geofield.maps.location.BtDiscoveryState(),
     val rtkVoiceEnabled: Boolean = true,
     val stakeoutVoiceEnabled: Boolean = true,
     val showBullseyeMode: Boolean = false,
@@ -294,6 +295,13 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                         stakeoutVoiceCoach.speakRtkStatus(q)
                     }
                 }
+            }
+        }
+
+        // 1B) Observe live Bluetooth RTK GNSS discovery & pairing state
+        viewModelScope.launch {
+            ntripClient.btDiscovery.collect { bt ->
+                _uiState.update { it.copy(btDiscovery = bt) }
             }
         }
 
@@ -1805,8 +1813,13 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         reEvaluateHazardZonesNow()
     }
 
-    // Stonex NTRIP / Bluetooth RTK Client
+    // Stonex / Universal NTRIP & Bluetooth RTK Client
     fun listPairedBluetoothDevices(): List<Pair<String, String>> = ntripClient.listPairedBluetoothDevices()
+    fun refreshBluetoothDevices() { ntripClient.refreshPairedBluetoothDevices() }
+    fun startBluetoothScan() { ntripClient.startBluetoothScan() }
+    fun stopBluetoothScan() { ntripClient.stopBluetoothScan(keepList = true) }
+    fun pairBluetoothDevice(address: String) { ntripClient.pairBluetoothDevice(address) }
+    fun requiredBluetoothPermissions(): Array<String> = ntripClient.requiredBluetoothPermissions()
 
     suspend fun fetchNtripMountpoints(
         host: String,
@@ -1837,7 +1850,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         locationTracker.stopTracking()
         compassTracker.stop()
-        ntripClient.disconnect()
+        ntripClient.shutdown()
         stakeoutVoiceCoach.shutdown()
         liveIslandManager.clearAll()
         com.geofield.maps.field.FieldAlertForegroundService.stop(getApplication())

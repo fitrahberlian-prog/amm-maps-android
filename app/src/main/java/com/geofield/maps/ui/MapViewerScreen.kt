@@ -129,6 +129,8 @@ fun MapViewerScreen(
     var showGeofenceDialog by remember { mutableStateOf(false) }
     var showArStakeoutDialog by remember { mutableStateOf(false) }
     var showCollabDialog by remember { mutableStateOf(false) }
+    var showWeeklyMapsDialog by remember { mutableStateOf(false) }
+    var showCheckUpdateDialog by remember { mutableStateOf(false) }
     var dismissedCompassAlert by remember { mutableStateOf(false) }
     var showCalibrationCoordDialogForPoint by remember { mutableIntStateOf(0) }
     var zoomCommand by remember { mutableStateOf(0 to 1f) }
@@ -491,6 +493,20 @@ fun MapViewerScreen(
                                     }
                                 )
                             }
+                            DropdownMenuItem(
+                                text = { Text("Update Peta Weekly") },
+                                onClick = {
+                                    showMenu = false
+                                    showWeeklyMapsDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Cek Pembaruan") },
+                                onClick = {
+                                    showMenu = false
+                                    showCheckUpdateDialog = true
+                                }
+                            )
                             DropdownMenuItem(
                                 text = { Text("Tentang Aplikasi") },
                                 onClick = {
@@ -1481,12 +1497,14 @@ fun MapViewerScreen(
             onToggleUserPlacemarks = { viewModel.toggleUserPlacemarksVisible(it) },
             showMapLabels = state.showMapLabels,
             onToggleMapLabels = { viewModel.toggleShowMapLabels() },
+            isCollabActive = state.collabStatus.isActive,
             onToggleLayer = { id, vis -> viewModel.toggleLayerVisibility(id, vis) },
             onDeleteLayer = { viewModel.deleteLayer(it) },
             onImportKmlClick = onImportKmlClick,
             onSelectPlacemark = { viewModel.jumpCameraToPlacemark(it) },
             onEditPlacemark = { viewModel.openEditPlacemark(it) },
             onDeletePlacemark = { viewModel.deletePlacemark(it) },
+            onDeletePlacemarksBatch = { ids -> viewModel.deletePlacemarksBatch(ids) },
             onStartMultiStakeout = { list ->
                 if (!gpsState.isTracking) onRequestGpsClick()
                 viewModel.startMultiPointStakeout(list)
@@ -1788,6 +1806,27 @@ fun MapViewerScreen(
             onManualSync = { viewModel.syncCollabBatchNow() },
             onCopied = onShowToast,
             onDismiss = { showCollabDialog = false }
+        )
+    }
+
+    if (showWeeklyMapsDialog) {
+        WeeklyMapsCatalogDialog(
+            existingMaps = state.maps,
+            activeMapId = state.activeMap?.id,
+            serverUrl = state.collabConfig.serverUrl,
+            onInstallWeeklyPdf = { file, title, copyFromId ->
+                viewModel.installDownloadedWeeklyPdf(file, title, copyFromId, openAfterInstall = true)
+            },
+            onToast = onShowToast,
+            onDismiss = { showWeeklyMapsDialog = false }
+        )
+    }
+
+    if (showCheckUpdateDialog) {
+        AppUpdateDialog(
+            serverUrl = state.collabConfig.serverUrl,
+            onToast = onShowToast,
+            onDismiss = { showCheckUpdateDialog = false }
         )
     }
 }

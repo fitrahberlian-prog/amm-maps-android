@@ -27,10 +27,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
@@ -43,6 +45,7 @@ import androidx.compose.material.icons.filled.Terrain
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -1572,12 +1575,14 @@ fun LayersAndPointsSheet(
     onToggleUserPlacemarks: (Boolean) -> Unit,
     showMapLabels: Boolean = true,
     onToggleMapLabels: () -> Unit = {},
+    isCollabActive: Boolean = false,
     onToggleLayer: (String, Boolean) -> Unit,
     onDeleteLayer: (KmlLayerRecord) -> Unit,
     onImportKmlClick: () -> Unit,
     onSelectPlacemark: (UserPlacemark) -> Unit,
     onEditPlacemark: (UserPlacemark) -> Unit,
     onDeletePlacemark: (UserPlacemark) -> Unit,
+    onDeletePlacemarksBatch: (Set<String>) -> Unit = {},
     onStartMultiStakeout: (List<UserPlacemark>) -> Unit = {},
     completedStakeoutLabels: Set<String> = emptySet(),
     onDismiss: () -> Unit
@@ -1588,11 +1593,17 @@ fun LayersAndPointsSheet(
     var selectedMethodFilter by remember { mutableStateOf<String?>(null) }
     var todayOnly by remember { mutableStateOf(false) }
 
+    // v7.3.0 Multi-Select Delete & Confirmation state
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedPointIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmBatchDeleteIds by remember { mutableStateOf<Set<String>?>(null) }
+    var confirmDeleteLayer by remember { mutableStateOf<KmlLayerRecord?>(null) }
+
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 380.dp, max = 620.dp)
+                .heightIn(min = 380.dp, max = 640.dp)
                 .padding(bottom = 16.dp)
         ) {
             // Global Map Labels toggle (moved from 3-dot menu for cleaner toolbar)
@@ -1616,7 +1627,11 @@ fun LayersAndPointsSheet(
                 )
                 Tab(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
+                    onClick = {
+                        selectedTab = 1
+                        isSelectionMode = false
+                        selectedPointIds = emptySet()
+                    },
                     text = { Text("Layer KML/DXF (${kmlLayers.size})") },
                     icon = { Icon(Icons.Default.Layers, null, modifier = Modifier.size(18.dp)) }
                 )
@@ -1715,6 +1730,7 @@ fun LayersAndPointsSheet(
                             pm.assayValue.lowercase().contains(q) ||
                             pm.category.lowercase().contains(q) ||
                             pm.folderPath.lowercase().contains(q) ||
+                            pm.collabUpdatedBy.lowercase().contains(q) ||
                             AvenzaSymbolCatalog.byId(pm.symbolId).displayName.lowercase().contains(q)
                         val matchesGrade = selectedGradeFilter == null || pm.oreGrade.equals(selectedGradeFilter, ignoreCase = true)
                         val matchesMethod = selectedMethodFilter == null || pm.miningMethod.equals(selectedMethodFilter, ignoreCase = true)
@@ -1723,7 +1739,73 @@ fun LayersAndPointsSheet(
                     }
                 }
 
-                if (filtered.size >= 2) {
+                // Batch Delete & Multi-Select Toolbar
+                if (filtered.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (!isSelectionMode) {
+                            OutlinedButton(
+                                onClick = {
+                                    isSelectionMode = true
+                                    selectedPointIds = emptySet()
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Checklist, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pilih Hapus", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { confirmBatchDeleteIds = filtered.map { it.id }.toSet() },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.DeleteSweep, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Hapus Semua (${filtered.size})", maxLines = 1)
+                            }
+                        } else {
+                            val allFilteredIds = filtered.map { it.id }.toSet()
+                            val allSelected = selectedPointIds.containsAll(allFilteredIds) && allFilteredIds.isNotEmpty()
+                            TextButton(
+                                onClick = {
+                                    selectedPointIds = if (allSelected) emptySet() else allFilteredIds
+                                }
+                            ) {
+                                Text(if (allSelected) "Batal Semua" else "Pilih Semua")
+                            }
+                            Spacer(Modifier.weight(1f))
+                            TextButton(
+                                onClick = {
+                                    isSelectionMode = false
+                                    selectedPointIds = emptySet()
+                                }
+                            ) {
+                                Text("Batal")
+                            }
+                            Button(
+                                onClick = {
+                                    if (selectedPointIds.isNotEmpty()) {
+                                        confirmBatchDeleteIds = selectedPointIds
+                                    }
+                                },
+                                enabled = selectedPointIds.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                            ) {
+                                Icon(Icons.Default.Delete, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Hapus (${selectedPointIds.size})")
+                            }
+                        }
+                    }
+                }
+
+                if (!isSelectionMode && filtered.size >= 2) {
                     OutlinedButton(
                         onClick = {
                             onDismiss()
@@ -1731,14 +1813,14 @@ fun LayersAndPointsSheet(
                         },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .padding(horizontal = 16.dp, vertical = 2.dp)
                     ) {
                         Icon(Icons.Default.MyLocation, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Mulai Multi-Stakeout Berurutan (${filtered.size} patok)")
                     }
                 } else {
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(4.dp))
                 }
 
                 if (filtered.isEmpty()) {
@@ -1758,16 +1840,30 @@ fun LayersAndPointsSheet(
                         items(filtered, key = { it.id }) { pm ->
                             val miningInfo = pm.miningSummary()
                             val isStakedDone = pm.title in completedStakeoutLabels
+                            val isChecked = pm.id in selectedPointIds
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        onSelectPlacemark(pm)
-                                        onDismiss()
+                                        if (isSelectionMode) {
+                                            selectedPointIds = if (isChecked) selectedPointIds - pm.id else selectedPointIds + pm.id
+                                        } else {
+                                            onSelectPlacemark(pm)
+                                            onDismiss()
+                                        }
                                     }
                                     .padding(horizontal = 16.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                if (isSelectionMode) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            selectedPointIds = if (checked) selectedPointIds + pm.id else selectedPointIds - pm.id
+                                        }
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                }
                                 AvenzaSymbolIcon(symbolId = pm.symbolId, size = 28.dp)
                                 Spacer(Modifier.width(12.dp))
                                 Column(Modifier.weight(1f)) {
@@ -1821,14 +1917,16 @@ fun LayersAndPointsSheet(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                IconButton(onClick = {
-                                    onDismiss()
-                                    onEditPlacemark(pm)
-                                }) {
-                                    Icon(Icons.Default.Edit, "Edit titik", tint = MaterialTheme.colorScheme.primary)
-                                }
-                                IconButton(onClick = { onDeletePlacemark(pm) }) {
-                                    Icon(Icons.Default.Delete, "Hapus titik", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (!isSelectionMode) {
+                                    IconButton(onClick = {
+                                        onDismiss()
+                                        onEditPlacemark(pm)
+                                    }) {
+                                        Icon(Icons.Default.Edit, "Edit titik", tint = MaterialTheme.colorScheme.primary)
+                                    }
+                                    IconButton(onClick = { onDeletePlacemark(pm) }) {
+                                        Icon(Icons.Default.Delete, "Hapus titik", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
                             }
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -1886,13 +1984,13 @@ fun LayersAndPointsSheet(
                                 Column(Modifier.weight(1f)) {
                                     Text(layer.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
-                                        text = "$importedCount titik (dapat diedit) • ${layer.featureCount} total fitur",
+                                        text = "$importedCount titik (ikut terhapus saat hapus layer) • ${layer.featureCount} total fitur",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
-                                IconButton(onClick = { onDeleteLayer(layer) }) {
-                                    Icon(Icons.Default.Delete, "Hapus layer", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                IconButton(onClick = { confirmDeleteLayer = layer }) {
+                                    Icon(Icons.Default.Delete, "Hapus layer KML/KMZ", tint = MaterialTheme.colorScheme.error)
                                 }
                             }
                             HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
@@ -1901,6 +1999,73 @@ fun LayersAndPointsSheet(
                 }
             }
         }
+    }
+
+    confirmBatchDeleteIds?.let { idsToDelete ->
+        AlertDialog(
+            onDismissRequest = { confirmBatchDeleteIds = null },
+            title = { Text("Hapus ${idsToDelete.size} Titik?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    buildString {
+                        append("Anda akan menghapus ${idsToDelete.size} titik secara permanen dari peta ini.")
+                        if (isCollabActive) {
+                            append("\n\nRoom Kolaborasi Live sedang aktif: penghapusan ini juga akan otomatis disinkronkan ke perangkat tim lain.")
+                        }
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeletePlacemarksBatch(idsToDelete)
+                        confirmBatchDeleteIds = null
+                        selectedPointIds = emptySet()
+                        isSelectionMode = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Hapus (${idsToDelete.size})")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchDeleteIds = null }) { Text("Batal") }
+            }
+        )
+    }
+
+    confirmDeleteLayer?.let { layer ->
+        val count = placemarks.count { it.sourceLayerId == layer.id }
+        AlertDialog(
+            onDismissRequest = { confirmDeleteLayer = null },
+            title = { Text("Hapus Layer KML/KMZ?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    buildString {
+                        append("Hapus layer \"${layer.name}\"")
+                        if (count > 0) append(" beserta $count titik/pin yang berasal dari file ini")
+                        append("?")
+                        if (isCollabActive && count > 0) {
+                            append("\n\nPenghapusan titik akan ikut tersinkron ke Room Kolaborasi Live.")
+                        }
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteLayer(layer)
+                        confirmDeleteLayer = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Hapus Layer")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteLayer = null }) { Text("Batal") }
+            }
+        )
     }
 }
 

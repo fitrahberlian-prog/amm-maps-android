@@ -96,7 +96,9 @@ fun MapLibraryScreen(
     onImportPdfClick: () -> Unit,
     onCreateOsmMap: (String) -> Unit,
     onOpenMap: (PdfMapRecord) -> Unit,
-    onDeleteMap: (PdfMapRecord) -> Unit
+    onDeleteMap: (PdfMapRecord) -> Unit,
+    onOpenWeeklyMaps: () -> Unit = {},
+    onOpenCheckUpdate: () -> Unit = {}
 ) {
     var pendingDelete by remember { mutableStateOf<PdfMapRecord?>(null) }
     var showAboutDialog by remember { mutableStateOf(false) }
@@ -194,60 +196,93 @@ fun MapLibraryScreen(
             )
         }
     ) { padding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
                 .background(MaterialTheme.colorScheme.background)
         ) {
-            when {
-                isLoading -> {
-                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+            // Quick Action Bar: Update Peta Weekly & Cek Pembaruan Aplikasi
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onOpenWeeklyMaps,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                ) {
+                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Peta Weekly", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                maps.isEmpty() -> {
-                    EmptyLibraryState(
-                        shortVer = shortVer,
-                        onImportPdfClick = onImportPdfClick,
-                        onCreateOsmClick = { showCreateOsmDialog = true },
-                        modifier = Modifier.align(Alignment.Center)
-                    )
+                OutlinedButton(
+                    onClick = onOpenCheckUpdate,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
+                ) {
+                    Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Cek Pembaruan", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                else -> {
-                    LazyColumn(
-                        contentPadding = PaddingValues(
-                            start = 16.dp,
-                            end = 16.dp,
-                            top = 12.dp,
-                            bottom = 96.dp
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        item {
-                            Text(
-                                text = "Daftar Peta (${maps.size})",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(bottom = 4.dp)
-                            )
-                        }
-                        items(maps, key = { it.id }) { mapRecord ->
-                            PdfMapCard(
-                                record = mapRecord,
-                                onClick = { onOpenMap(mapRecord) },
-                                onDelete = { pendingDelete = mapRecord }
-                            )
-                        }
-                        item {
-                            Text(
-                                text = "AMM Maps v$shortVer • PT Antareja Mahada Makmur",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 12.dp)
-                            )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                when {
+                    isLoading -> {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    }
+                    maps.isEmpty() -> {
+                        EmptyLibraryState(
+                            shortVer = shortVer,
+                            onImportPdfClick = onImportPdfClick,
+                            onCreateOsmClick = { showCreateOsmDialog = true },
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
+                    else -> {
+                        LazyColumn(
+                            contentPadding = PaddingValues(
+                                start = 16.dp,
+                                end = 16.dp,
+                                top = 4.dp,
+                                bottom = 96.dp
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            item {
+                                Text(
+                                    text = "Daftar Peta (${maps.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(bottom = 4.dp)
+                                )
+                            }
+                            items(maps, key = { it.id }) { mapRecord ->
+                                PdfMapCard(
+                                    record = mapRecord,
+                                    onClick = { onOpenMap(mapRecord) },
+                                    onDelete = { pendingDelete = mapRecord }
+                                )
+                            }
+                            item {
+                                Text(
+                                    text = "AMM Maps v$shortVer • PT Antareja Mahada Makmur",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 12.dp)
+                                )
+                            }
                         }
                     }
                 }

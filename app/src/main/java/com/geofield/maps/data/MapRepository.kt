@@ -63,6 +63,45 @@ class MapRepository(private val context: Context) {
         registerPdfFile(id, cleanTitle, targetFile)
     }
 
+    suspend fun importPdfFromLocalFile(sourceFile: File, customTitle: String): PdfMapRecord = withContext(Dispatchers.IO) {
+        val id = UUID.randomUUID().toString()
+        val cleanTitle = customTitle.trim().removeSuffix(".pdf").ifBlank { "Peta_Weekly_${id.take(6)}" }
+        val targetFile = File(mapsDir, "$id.pdf")
+        sourceFile.inputStream().use { input ->
+            FileOutputStream(targetFile).use { output ->
+                input.copyTo(output)
+            }
+        }
+        registerPdfFile(id, cleanTitle, targetFile)
+    }
+
+    suspend fun copyPlacemarksToMap(sourceMapId: String, targetMap: PdfMapRecord): Int = withContext(Dispatchers.IO) {
+        val srcPoints = db.getPlacemarksForMap(sourceMapId)
+        if (srcPoints.isEmpty()) return@withContext 0
+        var copied = 0
+        for (pm in srcPoints) {
+            val newPage = if (!targetMap.isOsmMap && targetMap.transform.isGeoreferenced) {
+                targetMap.transform.geoToPage(pm.latitude, pm.longitude)
+            } else null
+            val cloned = pm.copy(
+                id = UUID.randomUUID().toString(),
+                mapId = targetMap.id,
+                sourceLayerId = null,
+                pageX = newPage?.x,
+                pageY = newPage?.y
+            )
+            db.upsertPlacemark(cloned)
+            copied++
+        }
+        copied
+    }
+
+    suspend fun deletePlacemarksByIds(ids: Collection<String>) = withContext(Dispatchers.IO) {
+        for (id in ids) {
+            db.deletePlacemark(id)
+        }
+    }
+
     private suspend fun registerPdfFile(id: String, title: String, pdfFile: File): PdfMapRecord {
         val transform = GeoPdfParser.parse(pdfFile, 0)
         val thumbFile = File(thumbsDir, "$id.jpg")

@@ -1132,6 +1132,10 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteLayer(layer: KmlLayerRecord) {
         val map = _uiState.value.activeMap ?: return
         viewModelScope.launch {
+            val layerPoints = _uiState.value.placemarks.filter { it.sourceLayerId == layer.id }
+            if (_uiState.value.collabStatus.isActive) {
+                layerPoints.forEach { pm -> collabManager.pushDelete(pm.id) }
+            }
             repository.deleteLayer(layer)
             val updatedPlacemarks = repository.getPlacemarks(map.id)
             _uiState.update { state ->
@@ -1141,7 +1145,10 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     selectedPlacemark = if (state.selectedPlacemark?.sourceLayerId == layer.id) null else state.selectedPlacemark
                 )
             }
-            emitToast("Layer \"${layer.name}\" dihapus")
+            emitToast(
+                if (layerPoints.isNotEmpty()) "Layer \"${layer.name}\" & ${layerPoints.size} titik dihapus"
+                else "Layer \"${layer.name}\" dihapus"
+            )
             syncActiveMapToWatch()
         }
     }
@@ -1367,6 +1374,61 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
             emitToast("Titik \"${pm.title}\" dihapus")
             syncActiveMapToWatch()
+        }
+    }
+
+    fun deletePlacemarksBatch(ids: Set<String>) {
+        val map = _uiState.value.activeMap ?: return
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val isCollab = _uiState.value.collabStatus.isActive
+            if (isCollab) {
+                ids.forEach { id -> collabManager.pushDelete(id) }
+            }
+            repository.deletePlacemarksByIds(ids)
+            val updated = repository.getPlacemarks(map.id)
+            _uiState.update { state ->
+                state.copy(
+                    placemarks = updated,
+                    selectedPlacemark = if (state.selectedPlacemark?.id in ids) null else state.selectedPlacemark
+                )
+            }
+            emitToast("${ids.size} titik dihapus" + if (isCollab) " (tersinkron ke tim)" else "")
+            syncActiveMapToWatch()
+        }
+    }
+
+    fun deleteAllPlacemarks() {
+        val ids = _uiState.value.placemarks.map { it.id }.toSet()
+        deletePlacemarksBatch(ids)
+    }
+
+    fun installDownloadedWeeklyPdf(
+        pdfFile: File,
+        displayTitle: String,
+        copyPointsFromMapId: String?,
+        openAfterInstall: Boolean = true
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, busyMessage = "Memasang Peta Weekly \"$displayTitle\"...") }
+            try {
+                val newMap = repository.importPdfFromLocalFile(pdfFile, displayTitle)
+                var copiedCount = 0
+                if (!copyPointsFromMapId.isNullOrBlank()) {
+                    copiedCount = repository.copyPlacemarksToMap(copyPointsFromMapId, newMap)
+                }
+                runCatching { pdfFile.delete() }
+                val allMaps = repository.getAllMaps()
+                _uiState.update { it.copy(maps = allMaps, isBusy = false, busyMessage = null) }
+                val suffix = if (copiedCount > 0) " + $copiedCount titik Grade Control disalin" else ""
+                emitToast("Peta Weekly \"${newMap.name}\" terpasang$suffix")
+                if (openAfterInstall) {
+                    openMap(newMap)
+                }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(isBusy = false, busyMessage = null) }
+                emitToast("Gagal memasang Peta Weekly: ${t.message ?: "Error tidak diketahui"}")
+            }
         }
     }
 

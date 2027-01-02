@@ -287,6 +287,9 @@ class MainActivity : ComponentActivity() {
                             viewModel = viewModel
                         )
                     } else {
+                        var showWeeklyDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+                        var showUpdateDialog by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+
                         MapLibraryScreen(
                             maps = state.maps,
                             isLoading = state.isLoadingLibrary,
@@ -299,8 +302,35 @@ class MainActivity : ComponentActivity() {
                             onImportPdfClick = { pdfPicker.launch(arrayOf("application/pdf")) },
                             onCreateOsmMap = { name -> viewModel.createAndOpenOsmMap(name) },
                             onOpenMap = { viewModel.openMap(it) },
-                            onDeleteMap = { viewModel.deleteMap(it) }
+                            onDeleteMap = { viewModel.deleteMap(it) },
+                            onOpenWeeklyMaps = { showWeeklyDialog = true },
+                            onOpenCheckUpdate = { showUpdateDialog = true }
                         )
+
+                        if (showWeeklyDialog) {
+                            com.geofield.maps.ui.WeeklyMapsCatalogDialog(
+                                existingMaps = state.maps,
+                                activeMapId = state.activeMap?.id,
+                                serverUrl = state.collabConfig.serverUrl,
+                                onInstallWeeklyPdf = { file, title, copyFromId ->
+                                    viewModel.installDownloadedWeeklyPdf(file, title, copyFromId, openAfterInstall = true)
+                                },
+                                onToast = { msg ->
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                },
+                                onDismiss = { showWeeklyDialog = false }
+                            )
+                        }
+
+                        if (showUpdateDialog) {
+                            com.geofield.maps.ui.AppUpdateDialog(
+                                serverUrl = state.collabConfig.serverUrl,
+                                onToast = { msg ->
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                },
+                                onDismiss = { showUpdateDialog = false }
+                            )
+                        }
                     }
 
                     if (state.isBusy) {

@@ -1547,6 +1547,7 @@ fun MapViewerScreen(
                 viewModel.fetchNtripMountpoints(host, port, user, pass, ver)
             },
             onToggleRtkVoice = { viewModel.setRtkVoiceEnabled(it) },
+            onApplyConfig = { cfg -> viewModel.applyNtripRtkConfig(cfg) },
             onConnect = { cfg -> viewModel.connectNtripRtk(cfg) },
             onDisconnect = { viewModel.disconnectNtripRtk() },
             onDismiss = {

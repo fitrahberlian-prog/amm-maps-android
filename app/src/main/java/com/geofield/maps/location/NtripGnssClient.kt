@@ -71,7 +71,77 @@ enum class RtkFixQuality(
 
 enum class RtkCorrectionMode(val label: String) {
     NTRIP_INTERNET("NTRIP (Internet)"),
-    RADIO_BASE_UHF("Radio Base (UHF Offline)")
+    RADIO_BASE_UHF("Internal Radio (UHF)")
+}
+
+/**
+ * Exact Stonex Internal UHF Radio preset channels (matching Stonex Cube-a Radio Mode).
+ */
+data class StonexRadioChannelPreset(
+    val channel: Int,
+    val frequencyMhz: Double
+) {
+    val label: String
+        get() = String.format(Locale.US, "%d: %.5f", channel, frequencyMhz)
+
+    companion object {
+        val defaults: List<StonexRadioChannelPreset> = listOf(
+            StonexRadioChannelPreset(1, 438.12500),
+            StonexRadioChannelPreset(2, 440.12500),
+            StonexRadioChannelPreset(3, 441.12500),
+            StonexRadioChannelPreset(4, 442.12500),
+            StonexRadioChannelPreset(5, 443.12500),
+            StonexRadioChannelPreset(6, 444.12500),
+            StonexRadioChannelPreset(7, 446.12500),
+            StonexRadioChannelPreset(8, 447.12500)
+        )
+
+        fun frequencyForChannel(channel: Int): Double =
+            defaults.firstOrNull { it.channel == channel }?.frequencyMhz ?: 441.12500
+    }
+}
+
+/**
+ * Exact Stonex Internal UHF Radio protocols (matching Stonex Cube-a Radio Mode).
+ */
+enum class StonexRadioProtocol(
+    val label: String,
+    val sicCode: String,
+    val airBaud: Int
+) {
+    SATEL("SATEL", "SATEL", 19200),
+    PCC_EOT_4FSK("PCC-EOT(4FSK)", "PCC_EOT_4FSK", 9600),
+    PCC_EOT_GMSK("PCC-EOT(GMSK)", "PCC_EOT_GMSK", 9600),
+    TRIMTALK_450S("TrimTalk 450S(T)", "TRIMTALK", 9600),
+    SOUTH_9600("South 9600", "SOUTH", 9600),
+    TRIMMARK_III_19200("TrimMark III 19200", "TRIMMARK3", 19200),
+    SOUTH_19200("South 19200", "SOUTH19200", 19200),
+    TRIMTALK_4800("TrimTalk 4800", "TRIMTALK4800", 4800);
+
+    companion object {
+        fun fromNameOrDefault(raw: String?): StonexRadioProtocol =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true) }
+                ?: TRIMTALK_4800
+    }
+}
+
+/**
+ * Stonex Antenna Measurement Type (Vertical height / Slant height / Phase center).
+ * Matches Cube-a: Measured Height 1.600 m + Vertical offset 0.078 m = Antenna Height 1.678 m.
+ */
+enum class AntennaMeasurementType(val label: String) {
+    VERTICAL_HEIGHT("Vertical height"),
+    SLANT_HEIGHT("Slant height"),
+    PHASE_CENTER("Phase center (APC)");
+
+    companion object {
+        const val STONEX_ARP_TO_APC_METERS = 0.078
+        const val STONEX_SLANT_RADIUS_METERS = 0.077
+
+        fun fromNameOrDefault(raw: String?): AntennaMeasurementType =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true) }
+                ?: VERTICAL_HEIGHT
+    }
 }
 
 data class BtDeviceItem(
@@ -112,6 +182,7 @@ data class NmeaGnssFix(
     val hrmsMeters: Float?,
     val vrmsMeters: Float?,
     val diffAgeSeconds: Float? = null,
+    val diffStationId: String? = null,
     val bearingDeg: Float? = null,
     val speedMps: Float? = null,
     val tiltData: RtkTiltData? = null,
@@ -121,10 +192,11 @@ data class NmeaGnssFix(
 /**
  * RTK GNSS configuration supporting BOTH:
  * 1) NTRIP CORS over Internet (pre-filled with IDN: PTVI MIND ID, NTRIP 2.0, bboh-rtcm3msm5)
- * 2) Direct UHF Radio Base (Offline / No Internet — reads live RTK NMEA directly from Stonex/GNSS Rover via BT/TCP)
+ * 2) Stonex Internal Radio (UHF Offline — Channel 1..8, Frequency MHz, Protocol, Advanced Spacing,
+ *    Base Coordinate Change Notification, Measured Height + Measurement Type -> Antenna Height)
  */
 data class NtripConfig(
-    val correctionMode: RtkCorrectionMode = RtkCorrectionMode.NTRIP_INTERNET,
+    val correctionMode: RtkCorrectionMode = RtkCorrectionMode.RADIO_BASE_UHF,
     val profileName: String = "IDN: PTVI (MIND ID)",
     val host: String = "114.8.141.81",
     val port: Int = 2001,
@@ -133,25 +205,117 @@ data class NtripConfig(
     val username: String = "vale1234",
     val password: String = "vale1234",
     val ggaIntervalSec: Int = 5,
-    val poleHeightMeters: Double = 2.0,
+    val poleHeightMeters: Double = 1.600,
+    val antennaMeasurementType: AntennaMeasurementType = AntennaMeasurementType.VERTICAL_HEIGHT,
+    val antennaPhaseOffsetMeters: Double = AntennaMeasurementType.STONEX_ARP_TO_APC_METERS,
+    val radioChannel: Int = 3,
+    val radioFrequencyMhz: Double = 441.12500,
+    val radioProtocol: StonexRadioProtocol = StonexRadioProtocol.TRIMTALK_4800,
+    val radioChannelSpacingKhz: Double = 12.5,
+    val radioAutoSendSic: Boolean = true,
+    val notifyBaseCoordChange: Boolean = false,
     val roverTransport: String = "BLUETOOTH", // "BLUETOOTH" (Classic SPP + BLE UART) or "TCP"
     val roverTcpHost: String = "192.168.4.1",
     val roverTcpPort: Int = 9000,
     val bluetoothDeviceAddress: String = "",
     val bluetoothDeviceName: String = ""
-)
+) {
+    val effectiveAntennaHeightMeters: Double
+        get() {
+            val h = poleHeightMeters.coerceIn(0.0, 10.0)
+            val apc = antennaPhaseOffsetMeters.coerceIn(0.0, 0.5)
+            return when (antennaMeasurementType) {
+                AntennaMeasurementType.VERTICAL_HEIGHT -> h + apc
+                AntennaMeasurementType.SLANT_HEIGHT -> {
+                    val r = AntennaMeasurementType.STONEX_SLANT_RADIUS_METERS
+                    val vert = if (h > r) sqrt(h * h - r * r) else h
+                    vert + apc
+                }
+                AntennaMeasurementType.PHASE_CENTER -> h
+            }
+        }
+
+    companion object {
+        private const val PREF_NAME = "amm_rtk_config_v71"
+
+        fun load(context: Context): NtripConfig {
+            val sp = context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            if (!sp.contains("saved")) return NtripConfig()
+            val modeName = sp.getString("correctionMode", RtkCorrectionMode.RADIO_BASE_UHF.name)
+            val mode = runCatching { RtkCorrectionMode.valueOf(modeName ?: "") }.getOrDefault(RtkCorrectionMode.RADIO_BASE_UHF)
+            return NtripConfig(
+                correctionMode = mode,
+                profileName = sp.getString("profileName", "IDN: PTVI (MIND ID)") ?: "IDN: PTVI (MIND ID)",
+                host = sp.getString("host", "114.8.141.81") ?: "114.8.141.81",
+                port = sp.getInt("port", 2001),
+                ntripVersion = sp.getString("ntripVersion", "2.0") ?: "2.0",
+                mountpoint = sp.getString("mountpoint", "bboh-rtcm3msm5") ?: "bboh-rtcm3msm5",
+                username = sp.getString("username", "vale1234") ?: "vale1234",
+                password = sp.getString("password", "vale1234") ?: "vale1234",
+                ggaIntervalSec = sp.getInt("ggaIntervalSec", 5),
+                poleHeightMeters = sp.getFloat("poleHeightMeters", 1.600f).toDouble(),
+                antennaMeasurementType = AntennaMeasurementType.fromNameOrDefault(sp.getString("antennaMeasurementType", null)),
+                antennaPhaseOffsetMeters = sp.getFloat("antennaPhaseOffsetMeters", 0.078f).toDouble(),
+                radioChannel = sp.getInt("radioChannel", 3).coerceIn(1, 8),
+                radioFrequencyMhz = java.lang.Double.longBitsToDouble(
+                    sp.getLong("radioFrequencyMhzBits", java.lang.Double.doubleToRawLongBits(441.12500))
+                ),
+                radioProtocol = StonexRadioProtocol.fromNameOrDefault(sp.getString("radioProtocol", null)),
+                radioChannelSpacingKhz = sp.getFloat("radioChannelSpacingKhz", 12.5f).toDouble(),
+                radioAutoSendSic = sp.getBoolean("radioAutoSendSic", true),
+                notifyBaseCoordChange = sp.getBoolean("notifyBaseCoordChange", false),
+                roverTransport = sp.getString("roverTransport", "BLUETOOTH") ?: "BLUETOOTH",
+                roverTcpHost = sp.getString("roverTcpHost", "192.168.4.1") ?: "192.168.4.1",
+                roverTcpPort = sp.getInt("roverTcpPort", 9000),
+                bluetoothDeviceAddress = sp.getString("bluetoothDeviceAddress", "") ?: "",
+                bluetoothDeviceName = sp.getString("bluetoothDeviceName", "") ?: ""
+            )
+        }
+
+        fun save(context: Context, cfg: NtripConfig) {
+            context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean("saved", true)
+                .putString("correctionMode", cfg.correctionMode.name)
+                .putString("profileName", cfg.profileName)
+                .putString("host", cfg.host)
+                .putInt("port", cfg.port)
+                .putString("ntripVersion", cfg.ntripVersion)
+                .putString("mountpoint", cfg.mountpoint)
+                .putString("username", cfg.username)
+                .putString("password", cfg.password)
+                .putInt("ggaIntervalSec", cfg.ggaIntervalSec)
+                .putFloat("poleHeightMeters", cfg.poleHeightMeters.toFloat())
+                .putString("antennaMeasurementType", cfg.antennaMeasurementType.name)
+                .putFloat("antennaPhaseOffsetMeters", cfg.antennaPhaseOffsetMeters.toFloat())
+                .putInt("radioChannel", cfg.radioChannel)
+                .putLong("radioFrequencyMhzBits", java.lang.Double.doubleToRawLongBits(cfg.radioFrequencyMhz))
+                .putString("radioProtocol", cfg.radioProtocol.name)
+                .putFloat("radioChannelSpacingKhz", cfg.radioChannelSpacingKhz.toFloat())
+                .putBoolean("radioAutoSendSic", cfg.radioAutoSendSic)
+                .putBoolean("notifyBaseCoordChange", cfg.notifyBaseCoordChange)
+                .putString("roverTransport", cfg.roverTransport)
+                .putString("roverTcpHost", cfg.roverTcpHost)
+                .putInt("roverTcpPort", cfg.roverTcpPort)
+                .putString("bluetoothDeviceAddress", cfg.bluetoothDeviceAddress)
+                .putString("bluetoothDeviceName", cfg.bluetoothDeviceName)
+                .apply()
+        }
+    }
+}
 
 data class NtripClientStatus(
     val isConnected: Boolean = false,
     val isNtripStreaming: Boolean = false,
-    val activeCorrectionMode: RtkCorrectionMode = RtkCorrectionMode.NTRIP_INTERNET,
+    val activeCorrectionMode: RtkCorrectionMode = RtkCorrectionMode.RADIO_BASE_UHF,
     val rtcmBytesReceived: Long = 0L,
     val roverBytesReceived: Long = 0L,
     val nmeaSentencesCount: Int = 0,
     val latestFix: NmeaGnssFix? = null,
     val latestTilt: RtkTiltData? = null,
     val statusText: String = "Belum terhubung",
-    val lastRawNmea: String = ""
+    val lastRawNmea: String = "",
+    val lastRadioAck: String? = null,
+    val baseChangeAlert: String? = null
 )
 
 /**
@@ -261,6 +425,7 @@ object NmeaParser {
                 val groundAlt = rawAlt?.let { it - poleHeightMeters }
                 val geoid = parts[11].toDoubleOrNull()
                 val diffAge = parts.getOrNull(13)?.toFloatOrNull()
+                val diffStationId = parts.getOrNull(14)?.trim()?.takeIf { it.isNotEmpty() }
                 val fixQ = RtkFixQuality.fromGgaCode(q)
 
                 val hrms = if (lastLatStd != null && lastLonStd != null) {
@@ -286,6 +451,7 @@ object NmeaParser {
                     hrmsMeters = hrms,
                     vrmsMeters = lastAltStd,
                     diffAgeSeconds = diffAge,
+                    diffStationId = diffStationId,
                     bearingDeg = lastBearing,
                     speedMps = lastSpeedMps,
                     tiltData = activeTilt
@@ -365,7 +531,75 @@ class NtripGnssClient(
     @Volatile
     private var latestGgaForNtrip: String? = null
     @Volatile
+    private var activeConfig: NtripConfig = NtripConfig.load(appContext)
+    @Volatile
     private var activeConfigForBle: NtripConfig? = null
+    @Volatile
+    private var lastDiffStationId: String? = null
+
+    /**
+     * Live Apply (Stonex Cube-a "Apply" button):
+     * Saves config, immediately applies new Measured Height / Measurement Type -> Antenna Height,
+     * and if currently connected to rover in Internal Radio mode, immediately pushes Stonex #SIC
+     * channel / frequency / protocol commands without disconnecting Bluetooth/TCP!
+     */
+    fun applyConfigLive(newConfig: NtripConfig) {
+        NtripConfig.save(appContext, newConfig)
+        activeConfig = newConfig
+        activeConfigForBle = newConfig
+        val cur = _status.value
+        if (!cur.isConnected) {
+            _status.value = cur.copy(
+                activeCorrectionMode = newConfig.correctionMode,
+                lastRadioAck = "Pengaturan disimpan (Ch ${newConfig.radioChannel} • ${String.format(Locale.US, "%.5f", newConfig.radioFrequencyMhz)} MHz • ${newConfig.radioProtocol.label})"
+            )
+            return
+        }
+        if (newConfig.correctionMode == RtkCorrectionMode.RADIO_BASE_UHF) {
+            ntripJob?.cancel()
+            ntripJob = null
+            _status.value = cur.copy(
+                isNtripStreaming = false,
+                activeCorrectionMode = RtkCorrectionMode.RADIO_BASE_UHF
+            )
+            scope.launch {
+                sendStonexInternalRadioConfig(newConfig)
+            }
+        } else {
+            _status.value = cur.copy(activeCorrectionMode = RtkCorrectionMode.NTRIP_INTERNET)
+            if (newConfig.host.isNotBlank() && newConfig.mountpoint.isNotBlank()) {
+                startNtripStream(newConfig)
+            }
+        }
+    }
+
+    /**
+     * Sends standard Stonex / South SIC ASCII commands over the active Bluetooth/TCP rover link
+     * to configure Rover Internal UHF Radio Channel, Frequency (MHz), Protocol, Baud & Bandwidth.
+     */
+    private suspend fun sendStonexInternalRadioConfig(cfg: NtripConfig) {
+        val freqStr = String.format(Locale.US, "%.5f", cfg.radioFrequencyMhz.coerceIn(400.0, 480.0))
+        val bwStr = if (cfg.radioChannelSpacingKhz >= 20.0) "25" else "12.5"
+        val ch = cfg.radioChannel.coerceIn(1, 8)
+        val commands = listOf(
+            "#SIC,,SET,DEVICE.SYS_MODE,ROVER\r\n",
+            "#SIC,,SET,DEVICE.CUR_DATALINK,UHF\r\n",
+            "#SIC,,SET,RADIO.PROTOCOL,${cfg.radioProtocol.sicCode}\r\n",
+            "#SIC,,SET,RADIO.BAUD,${cfg.radioProtocol.airBaud}\r\n",
+            "#SIC,,SET,RADIO.BANDWIDTH,$bwStr\r\n",
+            "#SIC,,SET,RADIO.CHANNEL,$ch\r\n",
+            "#SIC,,SET,RADIO.FREQUENCE,$freqStr\r\n",
+            "#SIC,,SET,RADIO.CHANNEL_FREQUENCY,$ch,$freqStr\r\n"
+        )
+        for (cmd in commands) {
+            val bytes = cmd.toByteArray(Charsets.US_ASCII)
+            writeBytesToRover(bytes, 0, bytes.size)
+            delay(110L)
+        }
+        _status.value = _status.value.copy(
+            lastRadioAck = "Radio diterapkan: Ch $ch ($freqStr MHz) • ${cfg.radioProtocol.label}"
+        )
+    }
 
     private fun getBluetoothAdapter(): BluetoothAdapter? {
         val mgr = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -796,6 +1030,10 @@ class NtripGnssClient(
     fun connect(config: NtripConfig) {
         disconnect()
         stopBluetoothScan(keepList = true)
+        NtripConfig.save(appContext, config)
+        activeConfig = config
+        activeConfigForBle = config
+        lastDiffStationId = null
 
         if (config.roverTransport == "BLUETOOTH") {
             if (!hasBluetoothConnectPermission()) {
@@ -933,14 +1171,23 @@ class NtripGnssClient(
         _status.value = _status.value.copy(
             isConnected = true,
             activeCorrectionMode = config.correctionMode,
-            statusText = if (isRadioBase) "Radio Base UHF • Menunggu NMEA..." else "Terhubung • Menunggu NMEA..."
+            statusText = if (isRadioBase) {
+                "Internal Radio Ch ${config.radioChannel} (${String.format(Locale.US, "%.5f", config.radioFrequencyMhz)} MHz) • Menunggu NMEA..."
+            } else {
+                "Terhubung • Menunggu NMEA..."
+            }
         )
 
-        if (!isRadioBase && config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
+        if (isRadioBase && config.radioAutoSendSic) {
+            scope.launch {
+                delay(250L)
+                sendStonexInternalRadioConfig(activeConfig)
+            }
+        } else if (!isRadioBase && config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
             startNtripStream(config)
         }
 
-        // Binary-safe byte stream reader (handles \r, \n, \r\n, and mixed RTCM/binary packets cleanly)
+        // Binary-safe byte stream reader (handles \r, \n, \r\n, @SIC replies, and mixed RTCM/binary packets cleanly)
         val rawBuf = ByteArray(2048)
         val lineBuilder = StringBuilder(256)
         var totalRxBytes = 0L
@@ -958,18 +1205,21 @@ class NtripGnssClient(
                     if (lineBuilder.isNotEmpty()) {
                         val sentence = lineBuilder.toString()
                         lineBuilder.setLength(0)
-                        if (sentence.contains('$')) {
+                        if (sentence.contains('@') && sentence.uppercase(Locale.US).contains("SIC")) {
+                            handleSicResponse(sentence)
+                        } else if (sentence.contains('$')) {
                             lastNmeaTime = System.currentTimeMillis()
-                            processIncomingNmeaLine(sentence, config, totalRxBytes)
+                            processIncomingNmeaLine(sentence, activeConfig, totalRxBytes)
                         }
                     }
-                } else if (c == '$') {
-                    // Start of a new NMEA sentence even if previous line lacked newline
+                } else if (c == '$' || c == '@') {
                     if (lineBuilder.isNotEmpty()) {
                         val prev = lineBuilder.toString()
                         if (prev.startsWith("$")) {
                             lastNmeaTime = System.currentTimeMillis()
-                            processIncomingNmeaLine(prev, config, totalRxBytes)
+                            processIncomingNmeaLine(prev, activeConfig, totalRxBytes)
+                        } else if (prev.startsWith("@") && prev.uppercase(Locale.US).contains("SIC")) {
+                            handleSicResponse(prev)
                         }
                         lineBuilder.setLength(0)
                     }
@@ -997,6 +1247,16 @@ class NtripGnssClient(
         }
     }
 
+    private fun handleSicResponse(line: String) {
+        val clean = line.trim().take(72)
+        if (clean.contains("OK", ignoreCase = true)) {
+            val cfg = activeConfig
+            _status.value = _status.value.copy(
+                lastRadioAck = "Rover OK • Ch ${cfg.radioChannel} (${String.format(Locale.US, "%.5f", cfg.radioFrequencyMhz)} MHz • ${cfg.radioProtocol.label})"
+            )
+        }
+    }
+
     private fun processIncomingNmeaLine(line: String, config: NtripConfig, totalRxBytes: Long) {
         val trimmed = line.trim()
         val dollar = trimmed.indexOf('$')
@@ -1016,11 +1276,21 @@ class NtripGnssClient(
             )
             return
         }
-        val parsed = NmeaParser.parseLine(clean, poleHeightMeters = config.poleHeightMeters)
+        val parsed = NmeaParser.parseLine(clean, poleHeightMeters = config.effectiveAntennaHeightMeters)
         val cur = _status.value
         if (parsed != null) {
+            var baseAlert = cur.baseChangeAlert
+            val stId = parsed.diffStationId
+            if (stId != null && parsed.fixQuality != RtkFixQuality.INVALID && parsed.fixQuality != RtkFixQuality.GPS_SINGLE) {
+                val prevId = lastDiffStationId
+                if (prevId != null && prevId != stId && config.notifyBaseCoordChange) {
+                    baseAlert = "Koordinat / Stasiun Base berubah (ID $prevId → $stId)"
+                }
+                lastDiffStationId = stId
+            }
+
             val ageSuffix = parsed.diffAgeSeconds?.let { String.format(Locale.US, " • Age %.1fs", it) } ?: ""
-            val modePrefix = if (isRadioBase) "UHF " else ""
+            val modePrefix = if (isRadioBase) "Ch${config.radioChannel} " else ""
             _status.value = cur.copy(
                 isConnected = true,
                 activeCorrectionMode = config.correctionMode,
@@ -1029,6 +1299,7 @@ class NtripGnssClient(
                 latestFix = parsed,
                 latestTilt = parsed.tiltData ?: cur.latestTilt,
                 lastRawNmea = clean.take(80),
+                baseChangeAlert = baseAlert,
                 statusText = "$modePrefix${parsed.fixQuality.shortBadge} • ${parsed.satellites} sat$ageSuffix"
             )
             onFixReceived(parsed)
@@ -1113,14 +1384,23 @@ class NtripGnssClient(
                     }
                 }
 
-                val isRadioBase = config.correctionMode == RtkCorrectionMode.RADIO_BASE_UHF
+                val isRadioBase = activeConfig.correctionMode == RtkCorrectionMode.RADIO_BASE_UHF
                 _status.value = _status.value.copy(
                     isConnected = true,
-                    activeCorrectionMode = config.correctionMode,
-                    statusText = if (isRadioBase) "BLE UHF • Membaca NMEA..." else "BLE Terhubung • Membaca NMEA..."
+                    activeCorrectionMode = activeConfig.correctionMode,
+                    statusText = if (isRadioBase) {
+                        "BLE Internal Radio Ch ${activeConfig.radioChannel} • Membaca NMEA..."
+                    } else {
+                        "BLE Terhubung • Membaca NMEA..."
+                    }
                 )
-                if (!isRadioBase && config.host.isNotBlank() && config.mountpoint.isNotBlank()) {
-                    startNtripStream(config)
+                if (isRadioBase && activeConfig.radioAutoSendSic) {
+                    scope.launch {
+                        delay(400L)
+                        sendStonexInternalRadioConfig(activeConfig)
+                    }
+                } else if (!isRadioBase && activeConfig.host.isNotBlank() && activeConfig.mountpoint.isNotBlank()) {
+                    startNtripStream(activeConfig)
                 }
                 if (!ready.isCompleted) ready.complete(true)
             }
@@ -1144,7 +1424,7 @@ class NtripGnssClient(
             }
 
             private fun handleBleChunk(bytes: ByteArray) {
-                val cfg = activeConfigForBle ?: return
+                val cfg = activeConfig
                 rxTotal += bytes.size
                 for (b in bytes) {
                     val c = (b.toInt() and 0xFF).toChar()
@@ -1152,13 +1432,20 @@ class NtripGnssClient(
                         if (lineBuf.isNotEmpty()) {
                             val line = lineBuf.toString()
                             lineBuf.setLength(0)
-                            if (line.contains('$')) {
+                            if (line.contains('@') && line.uppercase(Locale.US).contains("SIC")) {
+                                handleSicResponse(line)
+                            } else if (line.contains('$')) {
                                 processIncomingNmeaLine(line, cfg, rxTotal)
                             }
                         }
-                    } else if (c == '$') {
-                        if (lineBuf.isNotEmpty() && lineBuf.startsWith("$")) {
-                            processIncomingNmeaLine(lineBuf.toString(), cfg, rxTotal)
+                    } else if (c == '$' || c == '@') {
+                        if (lineBuf.isNotEmpty()) {
+                            val prev = lineBuf.toString()
+                            if (prev.startsWith("$")) {
+                                processIncomingNmeaLine(prev, cfg, rxTotal)
+                            } else if (prev.startsWith("@") && prev.uppercase(Locale.US).contains("SIC")) {
+                                handleSicResponse(prev)
+                            }
                         }
                         lineBuf.setLength(0)
                         lineBuf.append(c)

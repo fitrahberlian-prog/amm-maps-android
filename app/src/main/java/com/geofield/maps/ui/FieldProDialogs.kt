@@ -10,6 +10,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,10 +24,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothSearching
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Radio
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SatelliteAlt
 import androidx.compose.material.icons.filled.Settings
@@ -36,6 +42,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,14 +76,17 @@ import com.geofield.maps.data.KmlLayerRecord
 import com.geofield.maps.field.GeofenceAlertState
 import com.geofield.maps.field.HazardZone
 import com.geofield.maps.field.HazardZoneKind
+import com.geofield.maps.location.AntennaMeasurementType
 import com.geofield.maps.location.BtDiscoveryState
 import com.geofield.maps.location.NtripClientStatus
 import com.geofield.maps.location.NtripConfig
 import com.geofield.maps.location.RtkCorrectionMode
+import com.geofield.maps.location.StonexRadioChannelPreset
+import com.geofield.maps.location.StonexRadioProtocol
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-// MARK: - 1. Klien NTRIP / Radio Base & Bluetooth RTK GNSS Dialog (Android-Exclusive)
+// MARK: - 1. Klien Stonex Internal Radio / NTRIP & Bluetooth RTK GNSS Dialog
 
 @Composable
 fun NtripRtkClientDialog(
@@ -90,6 +101,7 @@ fun NtripRtkClientDialog(
     onPairBtDevice: (String) -> Unit,
     onFetchMountpoints: suspend (String, Int, String, String, String) -> Result<List<String>>,
     onToggleRtkVoice: (Boolean) -> Unit,
+    onApplyConfig: (NtripConfig) -> Unit,
     onConnect: (NtripConfig) -> Unit,
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit
@@ -106,7 +118,20 @@ fun NtripRtkClientDialog(
     var username by remember { mutableStateOf(initialConfig.username) }
     var password by remember { mutableStateOf(initialConfig.password) }
     var ggaDelay by remember { mutableStateOf(initialConfig.ggaIntervalSec.toString()) }
-    var poleHeight by remember { mutableStateOf(String.format(Locale.US, "%.2f", initialConfig.poleHeightMeters)) }
+    var poleHeight by remember { mutableStateOf(String.format(Locale.US, "%.3f", initialConfig.poleHeightMeters)) }
+    var antennaType by remember { mutableStateOf(initialConfig.antennaMeasurementType) }
+    var antennaOffsetText by remember { mutableStateOf(String.format(Locale.US, "%.3f", initialConfig.antennaPhaseOffsetMeters)) }
+    var radioChannel by remember { mutableStateOf(initialConfig.radioChannel.coerceIn(1, 8)) }
+    var radioFreqText by remember { mutableStateOf(String.format(Locale.US, "%.5f", initialConfig.radioFrequencyMhz)) }
+    var radioProtocol by remember { mutableStateOf(initialConfig.radioProtocol) }
+    var radioSpacingKhz by remember { mutableStateOf(initialConfig.radioChannelSpacingKhz) }
+    var radioAutoSendSic by remember { mutableStateOf(initialConfig.radioAutoSendSic) }
+    var notifyBaseChange by remember { mutableStateOf(initialConfig.notifyBaseCoordChange) }
+    var showChannelMenu by remember { mutableStateOf(false) }
+    var showProtocolMenu by remember { mutableStateOf(false) }
+    var showAntennaTypeMenu by remember { mutableStateOf(false) }
+    var showRadioAdvanced by remember { mutableStateOf(false) }
+
     var tcpHost by remember { mutableStateOf(initialConfig.roverTcpHost) }
     var tcpPort by remember { mutableStateOf(initialConfig.roverTcpPort.toString()) }
     var selectedBtName by remember { mutableStateOf(initialConfig.bluetoothDeviceName) }
@@ -116,6 +141,36 @@ fun NtripRtkClientDialog(
     var loadingMounts by remember { mutableStateOf(false) }
     var mountMsg by remember { mutableStateOf<String?>(null) }
     var permissionRequestedOnce by remember { mutableStateOf(false) }
+
+    fun buildConfig(): NtripConfig = NtripConfig(
+        correctionMode = correctionMode,
+        profileName = profileName.trim().ifBlank { "IDN: PTVI (MIND ID)" },
+        host = host.trim(),
+        port = port.toIntOrNull() ?: 2001,
+        ntripVersion = ntripVersion,
+        mountpoint = mountpoint.trim(),
+        username = username.trim(),
+        password = password,
+        ggaIntervalSec = ggaDelay.toIntOrNull()?.coerceIn(1, 30) ?: 5,
+        poleHeightMeters = poleHeight.replace(',', '.').toDoubleOrNull()?.coerceIn(0.0, 10.0) ?: 1.600,
+        antennaMeasurementType = antennaType,
+        antennaPhaseOffsetMeters = antennaOffsetText.replace(',', '.').toDoubleOrNull()?.coerceIn(0.0, 0.5)
+            ?: AntennaMeasurementType.STONEX_ARP_TO_APC_METERS,
+        radioChannel = radioChannel.coerceIn(1, 8),
+        radioFrequencyMhz = radioFreqText.replace(',', '.').toDoubleOrNull()?.coerceIn(400.0, 480.0)
+            ?: StonexRadioChannelPreset.frequencyForChannel(radioChannel),
+        radioProtocol = radioProtocol,
+        radioChannelSpacingKhz = radioSpacingKhz,
+        radioAutoSendSic = radioAutoSendSic,
+        notifyBaseCoordChange = notifyBaseChange,
+        roverTransport = transport,
+        roverTcpHost = tcpHost.trim(),
+        roverTcpPort = tcpPort.toIntOrNull() ?: 9000,
+        bluetoothDeviceAddress = selectedBtAddr,
+        bluetoothDeviceName = selectedBtName
+    )
+
+    val effectiveAntennaHeight = buildConfig().effectiveAntennaHeightMeters
 
     val btPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -158,14 +213,14 @@ fun NtripRtkClientDialog(
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Default.SatelliteAlt, null, tint = Color(0xFF059669))
-                Text("RTK GNSS (Bluetooth / NTRIP)", fontWeight = FontWeight.Bold)
+                Text("RTK GNSS Stonex", fontWeight = FontWeight.Bold)
             }
         },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 540.dp)
+                    .heightIn(max = 560.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
@@ -203,43 +258,235 @@ fun NtripRtkClientDialog(
                                 else String.format(Locale.US, "%.2f m", it)
                             } ?: "-"
                             val ageTxt = fix.diffAgeSeconds?.let { String.format(Locale.US, " • Age %.1fs", it) } ?: ""
+                            val baseTxt = fix.diffStationId?.let { " • Base #$it" } ?: ""
                             Text(
-                                text = "Sat: ${fix.satellites} • HDOP: ${fix.hdop ?: "-"} • HRMS: $hrmsTxt$ageTxt",
+                                text = "Sat: ${fix.satellites} • HRMS: $hrmsTxt$ageTxt$baseTxt",
                                 fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        status.lastRadioAck?.let { ack ->
+                            Text(
+                                text = ack,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF059669),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        status.baseChangeAlert?.let { alertTxt ->
+                            Text(
+                                text = "⚠ $alertTxt",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFDC2626),
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
 
-                // Correction Source Mode: NTRIP Internet vs Radio Base UHF Offline
-                Text("Sumber Koreksi RTK", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                // Datalink / Communication Mode: Internal Radio vs NTRIP Internet
+                Text("Datalink (Communication Mode)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
                     FilterChip(
                         selected = correctionMode == RtkCorrectionMode.RADIO_BASE_UHF,
                         onClick = { correctionMode = RtkCorrectionMode.RADIO_BASE_UHF },
-                        label = { Text("Radio Base (UHF)") },
+                        label = { Text("Internal Radio", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingIcon = { Icon(Icons.Default.Radio, null, modifier = Modifier.size(16.dp)) },
                         modifier = Modifier.weight(1f)
                     )
                     FilterChip(
                         selected = correctionMode == RtkCorrectionMode.NTRIP_INTERNET,
                         onClick = { correctionMode = RtkCorrectionMode.NTRIP_INTERNET },
-                        label = { Text("NTRIP (Internet)") },
+                        label = { Text("NTRIP (Internet)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         modifier = Modifier.weight(1f)
                     )
                 }
 
                 if (correctionMode == RtkCorrectionMode.RADIO_BASE_UHF) {
+                    // Stonex Radio Mode Panel (Exact Match: Channel 1-8, Frequency MHz, 8 Protocols, Advanced)
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFF059669).copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF1D4ED8).copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, Color(0xFF1D4ED8).copy(alpha = 0.35f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "Mode Offline (Tanpa Internet): Rover menerima sinyal Radio UHF langsung dari Base terpasang, lalu mengirim koordinat & elevasi FIX/FLOAT/SINGLE ke HP via Bluetooth.",
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(9.dp)
-                        )
+                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Default.Radio, null, tint = Color(0xFF1D4ED8), modifier = Modifier.size(18.dp))
+                                Text(
+                                    "Radio Mode (Internal Radio Stonex)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF1D4ED8)
+                                )
+                            }
+
+                            // Channel Dropdown (1: 438.12500 .. 8: 447.12500)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                val currentChannelLabel = StonexRadioChannelPreset.defaults
+                                    .firstOrNull { it.channel == radioChannel }
+                                    ?.let { "${it.channel}: ${radioFreqText}" }
+                                    ?: "$radioChannel: $radioFreqText"
+                                OutlinedTextField(
+                                    value = currentChannelLabel,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("Channel") },
+                                    trailingIcon = { Icon(Icons.Default.ArrowDropDown, "Pilih Channel") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { showChannelMenu = true }
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .clickable { showChannelMenu = true }
+                                )
+                                DropdownMenu(
+                                    expanded = showChannelMenu,
+                                    onDismissRequest = { showChannelMenu = false }
+                                ) {
+                                    StonexRadioChannelPreset.defaults.forEach { preset ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = preset.label,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = if (preset.channel == radioChannel) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                radioChannel = preset.channel
+                                                radioFreqText = String.format(Locale.US, "%.5f", preset.frequencyMhz)
+                                                showChannelMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Frequency (MHz)
+                            OutlinedTextField(
+                                value = radioFreqText,
+                                onValueChange = { radioFreqText = it.filter { ch -> ch.isDigit() || ch == '.' || ch == ',' } },
+                                label = { Text("Frequency (MHz)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            // Protocol Dropdown (8 Stonex Protocols)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedTextField(
+                                    value = radioProtocol.label,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("Protocol") },
+                                    trailingIcon = { Icon(Icons.Default.ArrowDropDown, "Pilih Protocol") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .matchParentSize()
+                                        .clickable { showProtocolMenu = true }
+                                )
+                                DropdownMenu(
+                                    expanded = showProtocolMenu,
+                                    onDismissRequest = { showProtocolMenu = false }
+                                ) {
+                                    StonexRadioProtocol.entries.forEach { proto ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = proto.label,
+                                                    fontWeight = if (proto == radioProtocol) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                radioProtocol = proto
+                                                showProtocolMenu = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Advanced Expandable Section (Channel Spacing & Auto #SIC)
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { showRadioAdvanced = !showRadioAdvanced }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Advanced", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                    Icon(
+                                        if (showRadioAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
+                            if (showRadioAdvanced) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text("Spacing:", style = MaterialTheme.typography.labelSmall)
+                                        listOf(12.5, 25.0).forEach { sp ->
+                                            FilterChip(
+                                                selected = kotlin.math.abs(radioSpacingKhz - sp) < 0.5,
+                                                onClick = { radioSpacingKhz = sp },
+                                                label = { Text("$sp kHz") }
+                                            )
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        Text(
+                                            "${radioProtocol.airBaud} bps",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Kirim perintah #SIC ke Rover", style = MaterialTheme.typography.bodySmall)
+                                        Switch(checked = radioAutoSendSic, onCheckedChange = { radioAutoSendSic = it })
+                                    }
+                                }
+                            }
+
+                            // Notify when base coordinates change toggle
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "Notify when base coordinates change",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Switch(checked = notifyBaseChange, onCheckedChange = { notifyBaseChange = it })
+                            }
+                        }
                     }
                 }
 
@@ -553,31 +800,148 @@ fun NtripRtkClientDialog(
                     }
                 }
 
-                // Pole Height & GGA Delay
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = poleHeight,
-                        onValueChange = { poleHeight = it },
-                        label = { Text("Tinggi Pole (m)") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (correctionMode == RtkCorrectionMode.NTRIP_INTERNET) {
-                        OutlinedTextField(
-                            value = ggaDelay,
-                            onValueChange = { ggaDelay = it.filter(Char::isDigit) },
-                            label = { Text("Kirim GGA (dtk)") },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            modifier = Modifier.weight(1f)
+                // Antenna Parameters (Matches Stonex Cube-a: Measured Height + Measurement Type -> Antenna Height)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(
+                            "Antenna Parameters",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold
                         )
+
+                        // Measured Height + Quick Presets
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = poleHeight,
+                                onValueChange = { poleHeight = it.filter { ch -> ch.isDigit() || ch == '.' || ch == ',' } },
+                                label = { Text("Measured Height (m)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1.2f)
+                            )
+                            if (antennaType != AntennaMeasurementType.PHASE_CENTER) {
+                                OutlinedTextField(
+                                    value = antennaOffsetText,
+                                    onValueChange = { antennaOffsetText = it.filter { ch -> ch.isDigit() || ch == '.' || ch == ',' } },
+                                    label = { Text("APC +m") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.weight(0.75f)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(1.600, 1.800, 2.000, 2.200).forEach { preset ->
+                                val curH = poleHeight.replace(',', '.').toDoubleOrNull() ?: 1.600
+                                FilterChip(
+                                    selected = kotlin.math.abs(curH - preset) < 0.005,
+                                    onClick = { poleHeight = String.format(Locale.US, "%.3f", preset) },
+                                    label = { Text(String.format(Locale.US, "%.2f m", preset)) }
+                                )
+                            }
+                        }
+
+                        // Measurement Type Dropdown (Vertical height / Slant height / Phase center)
+                        Box(modifier = Modifier.fillMaxWidth()) {
+                            OutlinedTextField(
+                                value = antennaType.label,
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("Measurement Type") },
+                                trailingIcon = { Icon(Icons.Default.ArrowDropDown, "Measurement Type") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .matchParentSize()
+                                    .clickable { showAntennaTypeMenu = true }
+                            )
+                            DropdownMenu(
+                                expanded = showAntennaTypeMenu,
+                                onDismissRequest = { showAntennaTypeMenu = false }
+                            ) {
+                                AntennaMeasurementType.entries.forEach { t ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = t.label,
+                                                fontWeight = if (t == antennaType) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        },
+                                        onClick = {
+                                            antennaType = t
+                                            showAntennaTypeMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        // Live Calculated Antenna Height (e.g. 1.600 + 0.078 = 1.678 m)
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF059669).copy(alpha = 0.14f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "Antenna Height:",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.3f m", effectiveAntennaHeight),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = Color(0xFF059669),
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                            }
+                        }
+
+                        // Live Apply Button (pushes Stonex Internal Radio Ch/Freq/Protocol + Antenna Height immediately!)
+                        Button(
+                            onClick = { onApplyConfig(buildConfig()) },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8))
+                        ) {
+                            Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (status.isConnected) "Apply (Kirim ke Rover Stonex)" else "Apply (Simpan Pengaturan)",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
 
                 if (correctionMode == RtkCorrectionMode.NTRIP_INTERNET) {
                     // CORS NTRIP Server Settings (Auto-filled IDN: PTVI MIND ID)
                     Text("Server NTRIP (CORS)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    OutlinedTextField(
+                        value = ggaDelay,
+                        onValueChange = { ggaDelay = it.filter(Char::isDigit) },
+                        label = { Text("Kirim GGA (dtk)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     OutlinedTextField(
                         value = profileName,
                         onValueChange = { profileName = it },
@@ -712,25 +1076,7 @@ fun NtripRtkClientDialog(
                     enabled = canConnect,
                     onClick = {
                         onStopBtScan()
-                        onConnect(
-                            NtripConfig(
-                                correctionMode = correctionMode,
-                                profileName = profileName.trim().ifBlank { "IDN: PTVI (MIND ID)" },
-                                host = host.trim(),
-                                port = port.toIntOrNull() ?: 2001,
-                                ntripVersion = ntripVersion,
-                                mountpoint = mountpoint.trim(),
-                                username = username.trim(),
-                                password = password,
-                                ggaIntervalSec = ggaDelay.toIntOrNull()?.coerceIn(1, 30) ?: 5,
-                                poleHeightMeters = poleHeight.replace(',', '.').toDoubleOrNull()?.coerceIn(0.0, 10.0) ?: 2.0,
-                                roverTransport = transport,
-                                roverTcpHost = tcpHost.trim(),
-                                roverTcpPort = tcpPort.toIntOrNull() ?: 9000,
-                                bluetoothDeviceAddress = selectedBtAddr,
-                                bluetoothDeviceName = selectedBtName
-                            )
-                        )
+                        onConnect(buildConfig())
                     }
                 ) {
                     Text(

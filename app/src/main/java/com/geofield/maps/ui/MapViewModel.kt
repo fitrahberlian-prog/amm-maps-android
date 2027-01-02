@@ -294,8 +294,10 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun observeNtripAndLiveFieldEngines() {
-        // 1) Observe Stonex NTRIP RTK status + speak Fix/Float/Single changes when TTS enabled
+        // 1) Observe Stonex NTRIP / Internal Radio RTK status + speak Fix/Float/Single changes + base change alerts
+        _uiState.update { it.copy(ntripConfig = com.geofield.maps.location.NtripConfig.load(getApplication())) }
         viewModelScope.launch {
+            var lastNotifiedBaseAlert: String? = null
             ntripClient.status.collect { st ->
                 _uiState.update { it.copy(ntripStatus = st) }
                 val q = st.latestFix?.fixQuality
@@ -304,6 +306,11 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                     if (_uiState.value.rtkVoiceEnabled) {
                         stakeoutVoiceCoach.speakRtkStatus(q)
                     }
+                }
+                val bAlert = st.baseChangeAlert
+                if (bAlert != null && bAlert != lastNotifiedBaseAlert) {
+                    lastNotifiedBaseAlert = bAlert
+                    emitToast(bAlert)
                 }
             }
         }
@@ -1971,6 +1978,17 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(ntripConfig = config) }
         setLocationSourceMode(com.geofield.maps.location.LocationSourceMode.EXTERNAL_NTRIP_BT, openSettingsIfExternal = false)
         ntripClient.connect(config)
+    }
+
+    fun applyNtripRtkConfig(config: com.geofield.maps.location.NtripConfig) {
+        _uiState.update { it.copy(ntripConfig = config) }
+        ntripClient.applyConfigLive(config)
+        val msg = if (config.correctionMode == com.geofield.maps.location.RtkCorrectionMode.RADIO_BASE_UHF) {
+            "Radio Ch ${config.radioChannel} (${String.format(java.util.Locale.US, "%.5f", config.radioFrequencyMhz)} MHz • ${config.radioProtocol.label}) • Antena ${String.format(java.util.Locale.US, "%.3f", config.effectiveAntennaHeightMeters)} m diterapkan"
+        } else {
+            "Konfigurasi RTK & Tinggi Antena ${String.format(java.util.Locale.US, "%.3f", config.effectiveAntennaHeightMeters)} m diterapkan"
+        }
+        emitToast(msg)
     }
 
     fun disconnectNtripRtk() {

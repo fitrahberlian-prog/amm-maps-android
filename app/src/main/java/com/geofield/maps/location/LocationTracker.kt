@@ -52,6 +52,7 @@ data class GpsLocationState(
     val hdop: Float? = null,
     val hrmsMeters: Float? = null,
     val vrmsMeters: Float? = null,
+    val rtkTilt: RtkTiltData? = null,
     val provider: String? = null,
     val timestamp: Long = 0L,
     val statusMessage: String = "GPS nonaktif"
@@ -61,9 +62,10 @@ data class GpsLocationState(
 
 /**
  * Offline-first location & elevation tracker supporting:
- * 1. PHONE_GPS: Smartphone GPS fused with hardware Barometer (Sensor.TYPE_PRESSURE).
+ * 1. PHONE_GPS: Smartphone GPS fused with hardware Barometer + Anti-Jump / Provider-Priority filter.
  * 2. EXTERNAL_RTK_MOCK: External RTK GNSS receiver via Android Mock Location provider
  *    (uses RTK coordinates and RTK elevation directly without smartphone barometer fusion).
+ * 3. EXTERNAL_NTRIP_BT: Built-in Bluetooth/TCP NTRIP & Radio Base RTK GNSS receiver.
  */
 class LocationTracker(context: Context) {
 
@@ -78,6 +80,14 @@ class LocationTracker(context: Context) {
     private val elevationCalibrator = ElevationCalibrator(hasBarometer = pressureSensor != null)
     private var barometerRegistered = false
     private var sourceMode: LocationSourceMode = LocationSourceMode.PHONE_GPS
+
+    // Anti-jump / stability filter state (PHONE_GPS only; never alters External RTK raw precision)
+    private var lastAcceptedLat: Double? = null
+    private var lastAcceptedLon: Double? = null
+    private var lastAcceptedTimeMs: Long = 0L
+    private var lastAcceptedAccM: Float = Float.MAX_VALUE
+    private var lastGoodSatelliteTimeMs: Long = 0L
+    private var consecutiveOutliers: Int = 0
 
     private val _state = MutableStateFlow(
         GpsLocationState(
@@ -330,7 +340,61 @@ class LocationTracker(context: Context) {
             return
         }
 
-        // Standard Phone GPS + Barometer fusion mode
+        // Standard Phone GPS + Barometer fusion mode with Anti-Jump & Provider-Priority Filter
+        val nowMs = System.currentTimeMillis()
+        val provider = loc.provider ?: ""
+        val isSatellite = provider == LocationManager.GPS_PROVIDER
+        val isNetwork = provider == LocationManager.NETWORK_PROVIDER
+        val accVal = acc ?: 50f
+
+        // 1. Reject stale fixes (> 25s old) when we already have a fresh fix
+        if (lastAcceptedTimeMs > 0L && loc.time > 0L && (nowMs - loc.time) > 25_000L) {
+            return
+        }
+
+        // 2. Provider priority: never let coarse cell/Wi-Fi NETWORK_PROVIDER overwrite fresh satellite GPS fix
+        if (isNetwork && (nowMs - lastGoodSatelliteTimeMs) < 15_000L && accVal > (lastAcceptedAccM * 1.35f).coerceAtLeast(18f)) {
+            return
+        }
+
+        // 3. Reject severe accuracy degradation spikes (> 65m) when we recently had a solid fix (<= 22m)
+        if (lastAcceptedLat != null && (nowMs - lastAcceptedTimeMs) < 35_000L && lastAcceptedAccM <= 22f && accVal > 65f) {
+            return
+        }
+
+        // 4. Velocity-plausibility jump rejection (stops GPS glitches from throwing the blue dot far away)
+        var outLat = loc.latitude
+        var outLon = loc.longitude
+        if (lastAcceptedLat != null && lastAcceptedLon != null && lastAcceptedTimeMs > 0L) {
+            val dtSec = ((nowMs - lastAcceptedTimeMs).coerceAtLeast(200L)) / 1000.0
+            val results = FloatArray(1)
+            Location.distanceBetween(lastAcceptedLat!!, lastAcceptedLon!!, loc.latitude, loc.longitude, results)
+            val distM = results[0].toDouble()
+            val impliedSpeedMps = distM / dtSec
+
+            val isSuspiciousJump = dtSec <= 12.0 && distM > 28.0 && impliedSpeedMps > 42.0 && accVal > 12f
+            if (isSuspiciousJump && consecutiveOutliers < 2) {
+                consecutiveOutliers++
+                return
+            }
+            consecutiveOutliers = 0
+
+            // Adaptive light EMA smoothing for stationary micro-jitter (only when moving < 3m with moderate accuracy)
+            if (distM < 3.0 && accVal > 5f && dtSec < 6.0) {
+                val alpha = if (isSatellite) 0.42 else 0.28
+                outLat = lastAcceptedLat!! + (loc.latitude - lastAcceptedLat!!) * alpha
+                outLon = lastAcceptedLon!! + (loc.longitude - lastAcceptedLon!!) * alpha
+            }
+        }
+
+        lastAcceptedLat = outLat
+        lastAcceptedLon = outLon
+        lastAcceptedTimeMs = nowMs
+        lastAcceptedAccM = accVal
+        if (isSatellite && accVal <= 28f) {
+            lastGoodSatelliteTimeMs = nowMs
+        }
+
         val gpsAlt = extractBestGpsAltitude(loc)
         val elev = if (gpsAlt != null) {
             elevationCalibrator.onGpsAltitude(gpsAlt, acc)
@@ -342,8 +406,8 @@ class LocationTracker(context: Context) {
             isTracking = true,
             locationSourceMode = LocationSourceMode.PHONE_GPS,
             isMockLocation = fromMock,
-            latitude = loc.latitude,
-            longitude = loc.longitude,
+            latitude = outLat,
+            longitude = outLon,
             altitude = elev.elevationMeters,
             rawGpsAltitude = elev.rawGpsAltitudeMeters,
             pressureHpa = elev.pressureHpa,
@@ -354,8 +418,8 @@ class LocationTracker(context: Context) {
             bearing = if (loc.hasBearing()) loc.bearing else null,
             speedMps = if (loc.hasSpeed()) loc.speed else null,
             provider = loc.provider,
-            timestamp = loc.time,
-            statusMessage = "GPS aktif (±${loc.accuracy.toInt()} m)"
+            timestamp = nowMs,
+            statusMessage = "GPS aktif (±${accVal.toInt()} m)"
         )
     }
 
@@ -395,6 +459,7 @@ class LocationTracker(context: Context) {
             hdop = fix.hdop,
             hrmsMeters = fix.hrmsMeters,
             vrmsMeters = fix.vrmsMeters,
+            rtkTilt = fix.tiltData ?: _state.value.rtkTilt,
             provider = "NTRIP/BT RTK",
             timestamp = fix.timestampMs,
             statusMessage = "${fix.fixQuality.shortBadge} ($accLabel • ${fix.satellites} sat)"

@@ -30,7 +30,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -96,8 +99,15 @@ fun InteractiveOsmMapCanvas(
     showLabels: Boolean = true,
     hazardZones: List<com.geofield.maps.field.HazardZone> = emptyList(),
     isTouchLocked: Boolean = false,
+    compassHeadingDeg: Float? = null,
+    isFollowingGps: Boolean = false,
+    initialCenterLat: Double? = null,
+    initialCenterLon: Double? = null,
+    initialZoomLevel: Double? = null,
     jumpRequest: OsmJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
+    onUserManualPan: () -> Unit = {},
+    onPersistCameraState: (lat: Double, lon: Double, zoom: Double) -> Unit = { _, _, _ -> },
     onCrosshairGeoChanged: (GeoPoint) -> Unit,
     onPlacemarkTapped: (UserPlacemark) -> Unit,
     onPlacemarkMoved: (UserPlacemark, GeoPoint) -> Unit = { _, _ -> },
@@ -114,10 +124,10 @@ fun InteractiveOsmMapCanvas(
     val scope = rememberCoroutineScope()
     val tileManager = remember { OsmTileManager(context) }
 
-    // Default center: Indonesia (Sulawesi / central Indonesia) until GPS or KMZ jumps
-    var centerLat by remember(mapId) { mutableDoubleStateOf(-2.55) }
-    var centerLon by remember(mapId) { mutableDoubleStateOf(118.0) }
-    var zoomLevel by remember(mapId) { mutableDoubleStateOf(5.2) }
+    // Restore user's last center & zoom immediately when reopening map (or default to Indonesia)
+    var centerLat by remember(mapId) { mutableDoubleStateOf(initialCenterLat ?: -2.55) }
+    var centerLon by remember(mapId) { mutableDoubleStateOf(initialCenterLon ?: 118.0) }
+    var zoomLevel by remember(mapId) { mutableDoubleStateOf((initialZoomLevel ?: 5.2).coerceIn(3.0, 20.0)) }
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var tileTick by remember { mutableIntStateOf(0) }
@@ -132,17 +142,32 @@ fun InteractiveOsmMapCanvas(
         return img
     }
 
-    // Auto-center on existing placemarks when first opening an OSM map that already has points
+    // Only auto-center on first placemark if no saved viewport exists for this map
     LaunchedEffect(mapId) {
-        val first = visiblePlacemarks.firstOrNull()
-        if (first != null) {
-            centerLat = first.latitude
-            centerLon = first.longitude
-            zoomLevel = 15.0
-            onCrosshairGeoChanged(GeoPoint(centerLat, centerLon))
-        } else {
+        if (initialCenterLat == null || initialCenterLon == null) {
+            val first = visiblePlacemarks.firstOrNull()
+            if (first != null) {
+                centerLat = first.latitude
+                centerLon = first.longitude
+                zoomLevel = 15.0
+            }
+        }
+        onCrosshairGeoChanged(GeoPoint(centerLat, centerLon))
+    }
+
+    // Auto-follow blue dot while user walks — strictly preserves user's current zoomLevel!
+    LaunchedEffect(gpsState.latitude, gpsState.longitude, isFollowingGps) {
+        if (isFollowingGps && gpsState.hasFix && gpsState.latitude != null && gpsState.longitude != null) {
+            centerLat = gpsState.latitude
+            centerLon = gpsState.longitude
             onCrosshairGeoChanged(GeoPoint(centerLat, centerLon))
         }
+    }
+
+    // Debounced persistence of last OSM viewport for instant resume
+    LaunchedEffect(centerLat, centerLon, zoomLevel) {
+        delay(350L)
+        onPersistCameraState(centerLat, centerLon, zoomLevel)
     }
 
     fun geoToScreen(lat: Double, lon: Double): Offset {
@@ -164,6 +189,7 @@ fun InteractiveOsmMapCanvas(
         if (jumpRequest != null) {
             centerLat = jumpRequest.targetGeo.latitude
             centerLon = jumpRequest.targetGeo.longitude
+            // Strictly keep user's current zoomLevel when targetZoom == null (e.g. My Location click)
             jumpRequest.targetZoom?.let { z ->
                 zoomLevel = maxOf(zoomLevel, z).coerceIn(3.0, basemapStyle.maxZoom.toDouble())
             }
@@ -220,6 +246,7 @@ fun InteractiveOsmMapCanvas(
     val currentToolMode by rememberUpdatedState(toolMode)
     val currentBasemap by rememberUpdatedState(basemapStyle)
     val currentLocked by rememberUpdatedState(isTouchLocked)
+    val currentOnManualPan by rememberUpdatedState(onUserManualPan)
 
     val labelTextPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -338,6 +365,9 @@ fun InteractiveOsmMapCanvas(
                 detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
                     if (currentLocked || draggingPlacemark != null) return@detectTransformGestures
                     if (!gestureZoom.isFinite() || gestureZoom <= 0.1f || !centroid.x.isFinite() || !centroid.y.isFinite()) return@detectTransformGestures
+                    if (gestureZoom in 0.96f..1.04f && gesturePan.getDistance() > 5f) {
+                        currentOnManualPan()
+                    }
                     val maxZ = currentBasemap.maxZoom.toDouble()
                     val oldZ = zoomLevel
                     val safeZoom = gestureZoom.coerceIn(0.6f, 1.8f)
@@ -580,7 +610,7 @@ fun InteractiveOsmMapCanvas(
                 }
             }
 
-            // 4. Draw Live GPS Blue Dot & Accuracy Halo
+            // 4. Draw Live GPS Blue Dot, Compass Flashlight Beam & Accuracy Halo
             if (gpsState.hasFix) {
                 val gpsLat = gpsState.latitude!!
                 val gpsLon = gpsState.longitude!!
@@ -590,16 +620,39 @@ fun InteractiveOsmMapCanvas(
                     if (accMeters != null) {
                         val mpp = OsmProjection.metersPerPixel(gpsLat, zoomLevel)
                         val accRadiusPx = (accMeters / mpp).toFloat().coerceIn(18f, 260f)
-                        drawCircle(color = Color(0x332563EB), radius = accRadiusPx, center = gpsScreen)
+                        drawCircle(color = Color(0x2A2563EB), radius = accRadiusPx, center = gpsScreen)
                         drawCircle(
-                            color = Color(0x882563EB),
+                            color = Color(0x772563EB),
                             radius = accRadiusPx,
                             center = gpsScreen,
-                            style = Stroke(width = 2.5f)
+                            style = Stroke(width = 2.2f)
+                        )
+                    }
+                    val heading = compassHeadingDeg ?: gpsState.bearing
+                    if (heading != null && heading.isFinite()) {
+                        val beamRadius = 74f
+                        val sweepDeg = 58f
+                        val startDeg = heading - 90f - (sweepDeg / 2f)
+                        drawArc(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    Color(0xBB38BDF8),
+                                    Color(0x662563EB),
+                                    Color(0x002563EB)
+                                ),
+                                center = gpsScreen,
+                                radius = beamRadius
+                            ),
+                            startAngle = startDeg,
+                            sweepAngle = sweepDeg,
+                            useCenter = true,
+                            topLeft = Offset(gpsScreen.x - beamRadius, gpsScreen.y - beamRadius),
+                            size = Size(beamRadius * 2f, beamRadius * 2f)
                         )
                     }
                     drawCircle(color = Color.White, radius = 16f, center = gpsScreen)
                     drawCircle(color = Color(0xFF2563EB), radius = 11f, center = gpsScreen)
+                    drawCircle(color = Color(0x8893C5FD), radius = 4.5f, center = Offset(gpsScreen.x - 2f, gpsScreen.y - 2f))
                 }
             }
 

@@ -57,11 +57,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import com.geofield.maps.location.CompassState
+import com.geofield.maps.location.RtkTiltData
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
@@ -655,3 +669,173 @@ fun LocationSourcePickerDialog(
         }
     )
 }
+
+/**
+ * Electronic Bullseye Level / Nivo Bulat (Blue-Eye) for RTK GNSS pole leveling.
+ * Displays live tilt angle from RTK GNSS IMU ($KSXT/$PASHR/$PSTMTILT/$STXTILT) when available,
+ * and seamlessly falls back to smartphone gravity/accelerometer sensor with tap-to-zero calibration.
+ */
+@Composable
+fun RtkNivoBulatWidget(
+    rtkTilt: RtkTiltData?,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var phoneRoll by remember { mutableFloatStateOf(0f) }
+    var phonePitch by remember { mutableFloatStateOf(0f) }
+    var zeroRollOffset by remember { mutableFloatStateOf(0f) }
+    var zeroPitchOffset by remember { mutableFloatStateOf(0f) }
+    var compact by remember { mutableStateOf(false) }
+
+    DisposableEffect(context) {
+        val sm = runCatching { context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager }.getOrNull()
+        val sensor = sm?.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (event.values.size < 3) return
+                val gx = event.values[0]
+                val gy = event.values[1]
+                val gz = event.values[2]
+                val roll = (atan2(gx.toDouble(), gz.toDouble()) * 180.0 / PI).toFloat().coerceIn(-45f, 45f)
+                val pitch = (atan2(gy.toDouble(), hypot(gx.toDouble(), gz.toDouble())) * 180.0 / PI).toFloat().coerceIn(-45f, 45f)
+                phoneRoll = phoneRoll * 0.72f + roll * 0.28f
+                phonePitch = phonePitch * 0.72f + pitch * 0.28f
+            }
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+        if (sensor != null) {
+            runCatching { sm?.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI) }
+        }
+        onDispose {
+            runCatching { sm?.unregisterListener(listener) }
+        }
+    }
+
+    val useRtkImu = rtkTilt != null && rtkTilt.isFromRtkImu && (System.currentTimeMillis() - rtkTilt.timestampMs < 6000L)
+    val rollDeg = if (useRtkImu) rtkTilt!!.rollDeg else (phoneRoll - zeroRollOffset)
+    val pitchDeg = if (useRtkImu) rtkTilt!!.pitchDeg else (phonePitch - zeroPitchOffset)
+    val totalTilt = if (useRtkImu) rtkTilt!!.tiltDeg else hypot(rollDeg.toDouble(), pitchDeg.toDouble()).toFloat()
+
+    val levelColor = when {
+        totalTilt <= 1.5f -> Color(0xFF22C55E) // Green = Level!
+        totalTilt <= 5.0f -> Color(0xFFF59E0B) // Amber = Slight tilt
+        else -> Color(0xFFEF4444)              // Red = Tilted!
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xE60B1220),
+        shadowElevation = 6.dp,
+        modifier = modifier.clickable { compact = !compact }
+    ) {
+        if (compact) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(levelColor)
+                )
+                Text(
+                    text = String.format(Locale.US, "Nivo %.1f°", totalTilt),
+                    color = Color.White,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp
+                )
+            }
+        } else {
+            Column(
+                modifier = Modifier.padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = if (useRtkImu) "NIVO RTK IMU" else "NIVO RTK",
+                    color = if (useRtkImu) Color(0xFF34D399) else Color(0xFF38BDF8),
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 9.sp
+                )
+
+                Canvas(modifier = Modifier.size(66.dp)) {
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val maxR = size.minDimension / 2f - 2f
+
+                    // Fluid chamber background
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color(0xFF1E3A5F), Color(0xFF0A192F)),
+                            center = Offset(cx, cy),
+                            radius = maxR
+                        ),
+                        radius = maxR,
+                        center = Offset(cx, cy)
+                    )
+                    // Outer bezel
+                    drawCircle(color = Color(0xFF64748B), radius = maxR, center = Offset(cx, cy), style = Stroke(width = 2.2f))
+                    // 5° ring
+                    drawCircle(color = Color(0x55FFFFFF), radius = maxR * 0.62f, center = Offset(cx, cy), style = Stroke(width = 1.1f))
+                    // 1.5° level bullseye target ring
+                    drawCircle(color = levelColor.copy(alpha = 0.85f), radius = maxR * 0.28f, center = Offset(cx, cy), style = Stroke(width = 1.6f))
+
+                    // Crosshair lines
+                    drawLine(Color(0x44FFFFFF), Offset(cx - maxR, cy), Offset(cx + maxR, cy), strokeWidth = 1f)
+                    drawLine(Color(0x44FFFFFF), Offset(cx, cy - maxR), Offset(cx, cy + maxR), strokeWidth = 1f)
+
+                    // Bubble position (clamped to 12° full-scale radius)
+                    val maxDeg = 12f
+                    val dxNorm = (rollDeg / maxDeg).coerceIn(-1f, 1f)
+                    val dyNorm = (-pitchDeg / maxDeg).coerceIn(-1f, 1f)
+                    val mag = hypot(dxNorm.toDouble(), dyNorm.toDouble()).toFloat()
+                    val clampedScale = if (mag > 1f) 1f / mag else 1f
+                    val bubbleTravel = maxR * 0.72f
+                    val bx = cx + dxNorm * clampedScale * bubbleTravel
+                    val by = cy + dyNorm * clampedScale * bubbleTravel
+                    val bubbleR = maxR * 0.22f
+
+                    // Glowing blue-eye bubble
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(Color.White, levelColor, levelColor.copy(alpha = 0.75f)),
+                            center = Offset(bx - bubbleR * 0.25f, by - bubbleR * 0.25f),
+                            radius = bubbleR * 1.25f
+                        ),
+                        radius = bubbleR,
+                        center = Offset(bx, by)
+                    )
+                    drawCircle(color = Color.White.copy(alpha = 0.85f), radius = bubbleR, center = Offset(bx, by), style = Stroke(width = 1.2f))
+                }
+
+                Text(
+                    text = String.format(Locale.US, "%.1f° %s", totalTilt, if (totalTilt <= 1.5f) "✓" else ""),
+                    color = levelColor,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 11.sp
+                )
+                if (!useRtkImu) {
+                    Text(
+                        text = "Set Nol",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 9.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(Color(0x22FFFFFF))
+                            .clickable {
+                                zeroRollOffset = phoneRoll
+                                zeroPitchOffset = phonePitch
+                            }
+                            .padding(horizontal = 6.dp, vertical = 1.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+

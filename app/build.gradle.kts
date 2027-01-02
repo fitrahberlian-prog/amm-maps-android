@@ -12,8 +12,8 @@ android {
         applicationId = "com.geofield.maps"
         minSdk = 24
         targetSdk = 35
-        versionCode = 54
-        versionName = "5.4.0"
+        versionCode = 700
+        versionName = "7.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

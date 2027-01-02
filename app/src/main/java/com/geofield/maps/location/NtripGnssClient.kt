@@ -92,6 +92,15 @@ data class BtDiscoveryState(
     val statusMessage: String = "Ketuk 'Cari Perangkat' untuk memindai RTK GNSS"
 )
 
+data class RtkTiltData(
+    val tiltDeg: Float = 0f,
+    val rollDeg: Float = 0f,
+    val pitchDeg: Float = 0f,
+    val azimuthDeg: Float? = null,
+    val isFromRtkImu: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis()
+)
+
 data class NmeaGnssFix(
     val latitude: Double,
     val longitude: Double,
@@ -105,6 +114,7 @@ data class NmeaGnssFix(
     val diffAgeSeconds: Float? = null,
     val bearingDeg: Float? = null,
     val speedMps: Float? = null,
+    val tiltData: RtkTiltData? = null,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -139,12 +149,14 @@ data class NtripClientStatus(
     val roverBytesReceived: Long = 0L,
     val nmeaSentencesCount: Int = 0,
     val latestFix: NmeaGnssFix? = null,
+    val latestTilt: RtkTiltData? = null,
     val statusText: String = "Belum terhubung",
     val lastRawNmea: String = ""
 )
 
 /**
- * Pure-Kotlin NMEA-0183 parser supporting GGA, GST, and RMC from Stonex RTK GNSS
+ * Pure-Kotlin NMEA-0183 parser supporting GGA, GST, RMC, and IMU Tilt sentences
+ * (KSXT, PASHR, PSTMTILT, STXTILT, GNTILT, PSAT HPR) from Stonex RTK GNSS
  * (S900A, S980A, S990A, S700A, S850A, S580), CHCNAV, Hi-Target, South, Emlid, Trimble & standard RTK rovers.
  */
 object NmeaParser {
@@ -153,6 +165,65 @@ object NmeaParser {
     private var lastAltStd: Float? = null
     private var lastBearing: Float? = null
     private var lastSpeedMps: Float? = null
+    private var lastTilt: RtkTiltData? = null
+
+    fun parseTiltLine(line: String): RtkTiltData? {
+        val trimmed = line.trim()
+        val dollarIdx = trimmed.indexOf('$')
+        if (dollarIdx < 0) return null
+        val nmea = if (dollarIdx > 0) trimmed.substring(dollarIdx) else trimmed
+        val body = nmea.substringBefore('*')
+        val parts = body.split(',')
+        if (parts.size < 4) return null
+        val head = parts[0].uppercase(Locale.US)
+
+        val parsed: RtkTiltData? = when {
+            // Unicore / Stonex / CHCNAV $KSXT: ..., heading(14), pitch(15), track(16), vel(17), roll(18 or 19)...
+            head == "\$KSXT" && parts.size >= 16 -> {
+                val heading = parts.getOrNull(14)?.toFloatOrNull()
+                val pitch = parts.getOrNull(15)?.toFloatOrNull()
+                val roll = parts.getOrNull(18)?.toFloatOrNull() ?: parts.getOrNull(16)?.toFloatOrNull()
+                if (pitch != null && roll != null && kotlin.math.abs(pitch) <= 90f && kotlin.math.abs(roll) <= 90f) {
+                    val total = kotlin.math.hypot(pitch.toDouble(), roll.toDouble()).toFloat()
+                    RtkTiltData(tiltDeg = total, rollDeg = roll, pitchDeg = pitch, azimuthDeg = heading, isFromRtkImu = true)
+                } else null
+            }
+            // Standard $PASHR,time,heading,T,roll,pitch,heave,...
+            head == "\$PASHR" && parts.size >= 6 -> {
+                val heading = parts.getOrNull(2)?.toFloatOrNull()
+                val roll = parts.getOrNull(4)?.toFloatOrNull()
+                val pitch = parts.getOrNull(5)?.toFloatOrNull()
+                if (roll != null && pitch != null) {
+                    val total = kotlin.math.hypot(pitch.toDouble(), roll.toDouble()).toFloat()
+                    RtkTiltData(tiltDeg = total, rollDeg = roll, pitchDeg = pitch, azimuthDeg = heading, isFromRtkImu = true)
+                } else null
+            }
+            // Hemisphere / Stonex $PSAT,HPR,time,heading,pitch,roll,...
+            head == "\$PSAT" && parts.getOrNull(1).equals("HPR", ignoreCase = true) && parts.size >= 6 -> {
+                val heading = parts.getOrNull(3)?.toFloatOrNull()
+                val pitch = parts.getOrNull(4)?.toFloatOrNull()
+                val roll = parts.getOrNull(5)?.toFloatOrNull()
+                if (pitch != null && roll != null) {
+                    val total = kotlin.math.hypot(pitch.toDouble(), roll.toDouble()).toFloat()
+                    RtkTiltData(tiltDeg = total, rollDeg = roll, pitchDeg = pitch, azimuthDeg = heading, isFromRtkImu = true)
+                } else null
+            }
+            // Stonex / Generic IMU tilt: $PSTMTILT / $STXTILT / $GNTILT / $GNATT / $TILT
+            head.contains("TILT") || head.endsWith("ATT") -> {
+                val nums = parts.drop(1).mapNotNull { it.toFloatOrNull() }
+                if (nums.size >= 2) {
+                    val p = nums[0].coerceIn(-90f, 90f)
+                    val r = nums[1].coerceIn(-90f, 90f)
+                    val az = nums.getOrNull(2)
+                    val total = kotlin.math.hypot(p.toDouble(), r.toDouble()).toFloat()
+                    RtkTiltData(tiltDeg = total, rollDeg = r, pitchDeg = p, azimuthDeg = az, isFromRtkImu = true)
+                } else null
+            }
+            else -> null
+        }
+        if (parsed != null) lastTilt = parsed
+        return parsed
+    }
 
     fun parseLine(line: String, poleHeightMeters: Double = 0.0): NmeaGnssFix? {
         val trimmed = line.trim()
@@ -163,6 +234,9 @@ object NmeaParser {
         val parts = body.split(',')
         if (parts.isEmpty()) return null
         val talkerAndType = parts[0].uppercase(Locale.US)
+
+        // Check IMU tilt sentence first
+        if (parseTiltLine(nmea) != null) return null
 
         return when {
             talkerAndType.endsWith("GST") && parts.size >= 9 -> {
@@ -200,6 +274,7 @@ object NmeaParser {
                         RtkFixQuality.INVALID -> null
                     }
                 }
+                val activeTilt = lastTilt?.takeIf { System.currentTimeMillis() - it.timestampMs < 5000L }
                 NmeaGnssFix(
                     latitude = lat,
                     longitude = lon,
@@ -212,7 +287,8 @@ object NmeaParser {
                     vrmsMeters = lastAltStd,
                     diffAgeSeconds = diffAge,
                     bearingDeg = lastBearing,
-                    speedMps = lastSpeedMps
+                    speedMps = lastSpeedMps,
+                    tiltData = activeTilt
                 )
             }
             else -> null
@@ -931,6 +1007,15 @@ class NtripGnssClient(
         if (clean.contains("GGA", ignoreCase = true)) {
             latestGgaForNtrip = clean
         }
+        val parsedTilt = NmeaParser.parseTiltLine(clean)
+        if (parsedTilt != null) {
+            _status.value = _status.value.copy(
+                isConnected = true,
+                roverBytesReceived = totalRxBytes,
+                latestTilt = parsedTilt
+            )
+            return
+        }
         val parsed = NmeaParser.parseLine(clean, poleHeightMeters = config.poleHeightMeters)
         val cur = _status.value
         if (parsed != null) {
@@ -942,6 +1027,7 @@ class NtripGnssClient(
                 roverBytesReceived = totalRxBytes,
                 nmeaSentencesCount = cur.nmeaSentencesCount + 1,
                 latestFix = parsed,
+                latestTilt = parsed.tiltData ?: cur.latestTilt,
                 lastRawNmea = clean.take(80),
                 statusText = "$modePrefix${parsed.fixQuality.shortBadge} • ${parsed.satellites} sat$ageSuffix"
             )

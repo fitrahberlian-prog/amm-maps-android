@@ -63,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,9 +74,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.geofield.maps.geopdf.GeoMath
 import com.geofield.maps.location.CompassState
@@ -226,6 +229,14 @@ fun MapViewerScreen(
     }
 
     var liveMetersPerPixel by remember(map.id) { mutableStateOf<Double?>(null) }
+    val baseDensity = LocalDensity.current
+    // Prevent HUD text/buttons from clipping on Android phones with Extra-Large font/display settings
+    val adaptiveHudDensity = remember(baseDensity) {
+        Density(
+            density = baseDensity.density,
+            fontScale = baseDensity.fontScale.coerceIn(0.85f, 1.12f)
+        )
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (isOsm) {
@@ -242,8 +253,15 @@ fun MapViewerScreen(
                 showLabels = state.showMapLabels,
                 hazardZones = state.hazardZones,
                 isTouchLocked = state.isTouchLocked,
+                compassHeadingDeg = if (compassState.isAvailable) compassState.azimuthDeg else null,
+                isFollowingGps = state.isFollowingGps,
+                initialCenterLat = state.restoredOsmLat,
+                initialCenterLon = state.restoredOsmLon,
+                initialZoomLevel = state.restoredOsmZoom,
                 jumpRequest = state.osmJump,
                 zoomCommandNonce = zoomCommand,
+                onUserManualPan = { viewModel.onUserManualPan() },
+                onPersistCameraState = { lat, lon, z -> viewModel.persistOsmCameraState(map.id, lat, lon, z) },
                 onCrosshairGeoChanged = { viewModel.updateOsmCrosshairGeo(it) },
                 onPlacemarkTapped = { viewModel.selectPlacemark(it) },
                 onPlacemarkMoved = { pm, newGeo -> viewModel.movePlacemarkOnOsm(pm, newGeo) },
@@ -270,8 +288,15 @@ fun MapViewerScreen(
                 showBingSatelliteUnderlay = state.showBingSatelliteUnderlay,
                 pdfOpacity = state.pdfOpacity,
                 isTouchLocked = state.isTouchLocked,
+                compassHeadingDeg = if (compassState.isAvailable) compassState.azimuthDeg else null,
+                isFollowingGps = state.isFollowingGps,
+                initialZoom = state.restoredPdfZoom,
+                initialPanX = state.restoredPdfPanX,
+                initialPanY = state.restoredPdfPanY,
                 cameraJump = state.cameraJump,
                 zoomCommandNonce = zoomCommand,
+                onUserManualPan = { viewModel.onUserManualPan() },
+                onPersistCameraState = { z, px, py -> viewModel.persistPdfCameraState(map.id, z, px, py) },
                 onCrosshairChanged = { viewModel.updateCrosshairPagePoint(it) },
                 onViewportChanged = { rect, z, cw, ch -> viewModel.onMapViewportChanged(rect, z, cw, ch) },
                 onPlacemarkTapped = { viewModel.selectPlacemark(it) },
@@ -283,6 +308,10 @@ fun MapViewerScreen(
                 modifier = Modifier.fillMaxSize()
             )
         }
+
+        // Wrap map overlays with adaptive fontScale so Large/Huge Android display settings never clip UI
+        CompositionLocalProvider(LocalDensity provides adaptiveHudDensity) {
+        Box(modifier = Modifier.fillMaxSize()) {
 
         // Top Overlay: Header Bar + Live Coordinate & Elevation Strip
         Column(
@@ -667,12 +696,20 @@ fun MapViewerScreen(
                 )
             }
 
-            // Live Interactive Compass Rose Badge
-            if (compassState.isAvailable) {
-                CompassBadgeOverlay(
-                    compass = compassState,
-                    onClick = { showCompassDialog = true }
-                )
+            // Live Interactive Compass Rose Badge + RTK GNSS Electronic Bullseye Level (Nivo Bulat)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                if (compassState.isAvailable) {
+                    CompassBadgeOverlay(
+                        compass = compassState,
+                        onClick = { showCompassDialog = true }
+                    )
+                }
+                if (state.locationSourceMode.isExternalRtk) {
+                    RtkNivoBulatWidget(rtkTilt = gpsState.rtkTilt)
+                }
             }
 
             // v5.3.0 Out-of-Bounds GPS Notice ("Peta di luar lokasi GPS")
@@ -750,11 +787,15 @@ fun MapViewerScreen(
 
             SmallFloatingActionButton(
                 onClick = onRequestGpsClick,
-                containerColor = if (gpsState.isTracking) Color(0xFF2563EB) else MaterialTheme.colorScheme.surface,
-                contentColor = if (gpsState.isTracking) Color.White else MaterialTheme.colorScheme.onSurface,
+                containerColor = when {
+                    state.isFollowingGps -> Color(0xFF0284C7)
+                    gpsState.isTracking -> Color(0xFF2563EB)
+                    else -> MaterialTheme.colorScheme.surface
+                },
+                contentColor = if (state.isFollowingGps || gpsState.isTracking) Color.White else MaterialTheme.colorScheme.onSurface,
                 shape = CircleShape
             ) {
-                Icon(Icons.Default.MyLocation, contentDescription = "Lokasi GPS Saya")
+                Icon(Icons.Default.MyLocation, contentDescription = if (state.isFollowingGps) "Mengikuti GPS Aktif" else "Lokasi GPS Saya")
             }
 
             SmallFloatingActionButton(
@@ -1062,39 +1103,44 @@ fun MapViewerScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                    .padding(horizontal = 4.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 BottomMapAction(
                                     icon = Icons.Default.AddLocationAlt,
-                                    label = "Tambah Titik",
+                                    label = "Titik",
                                     tint = Color(0xFFEF4444),
-                                    onClick = { viewModel.setToolMode(MapToolMode.DROP_PIN_CROSSHAIR) }
+                                    onClick = { viewModel.setToolMode(MapToolMode.DROP_PIN_CROSSHAIR) },
+                                    modifier = Modifier.weight(1f)
                                 )
                                 BottomMapAction(
                                     icon = Icons.Default.TrackChanges,
                                     label = "Stakeout",
                                     tint = Color(0xFFEA580C),
-                                    onClick = { showStakeoutDialog = true }
+                                    onClick = { showStakeoutDialog = true },
+                                    modifier = Modifier.weight(1f)
                                 )
                                 BottomMapAction(
                                     icon = Icons.Default.FileOpen,
-                                    label = "KMZ / CSV",
+                                    label = "KMZ/CSV",
                                     tint = MaterialTheme.colorScheme.secondary,
-                                    onClick = onImportKmlClick
+                                    onClick = onImportKmlClick,
+                                    modifier = Modifier.weight(1f)
                                 )
                                 BottomMapAction(
                                     icon = Icons.Default.Layers,
-                                    label = "Titik (${state.placemarks.size})",
+                                    label = "Layer (${state.placemarks.size})",
                                     tint = MaterialTheme.colorScheme.primary,
-                                    onClick = { showLayersSheet = true }
+                                    onClick = { showLayersSheet = true },
+                                    modifier = Modifier.weight(1f)
                                 )
                                 BottomMapAction(
                                     icon = Icons.Default.Share,
                                     label = "Ekspor",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    onClick = { showExportDialog = true }
+                                    onClick = { showExportDialog = true },
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                         }
@@ -1313,6 +1359,8 @@ fun MapViewerScreen(
                 }
             }
         }
+        } // end adaptive overlay Box
+        } // end CompositionLocalProvider(adaptiveHudDensity)
     }
 
     // --- Modals & Bottom Sheets ---
@@ -1685,19 +1733,20 @@ private fun BottomMapAction(
     icon: ImageVector,
     label: String,
     tint: Color,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(horizontal = 2.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
             tint = tint,
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier.size(22.dp)
         )
         Spacer(Modifier.height(3.dp))
         Text(
@@ -1705,7 +1754,9 @@ private fun BottomMapAction(
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium,
             color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

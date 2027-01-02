@@ -30,8 +30,10 @@ import com.geofield.maps.wearsync.PhoneWearEvent
 import com.geofield.maps.wearsync.PhoneWearSyncManager
 import com.geofield.maps.wearsync.WearConnectionStatus
 import com.geofield.maps.wearsync.WearSyncEventBus
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -136,7 +138,15 @@ data class MapUiState(
     val outOfBoundsGpsBanner: Boolean = false,
     val stakeoutQueue: List<com.geofield.maps.geopdf.StakeoutTarget> = emptyList(),
     val stakeoutQueueIndex: Int = 0,
-    val completedStakeoutLabels: Set<String> = emptySet()
+    val completedStakeoutLabels: Set<String> = emptySet(),
+    // v7.0.0 Follow GPS & Instant Viewport Resume
+    val isFollowingGps: Boolean = false,
+    val restoredPdfZoom: Float = 1f,
+    val restoredPdfPanX: Float = 0f,
+    val restoredPdfPanY: Float = 0f,
+    val restoredOsmLat: Double? = null,
+    val restoredOsmLon: Double? = null,
+    val restoredOsmZoom: Double? = null
 ) {
     fun visiblePlacemarks(): List<UserPlacemark> {
         val visibleLayerIds = kmlLayers.filter { it.isVisible }.map { it.id }.toSet()
@@ -277,7 +287,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         locationTracker.setLocationSourceMode(initialLocationSource)
-        refreshLibrary()
+        refreshLibrary(autoResumeLastMap = true)
         refreshWearStatus()
         observeWearEvents()
         observeNtripAndLiveFieldEngines()
@@ -618,11 +628,44 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    fun refreshLibrary() {
+    private fun pdfBaseCacheFile(mapId: String): File {
+        val dir = File(getApplication<Application>().cacheDir, "pdf_base_cache")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "$mapId.jpg")
+    }
+
+    fun persistPdfCameraState(mapId: String, zoom: Float, panX: Float, panY: Float) {
+        if (!zoom.isFinite() || !panX.isFinite() || !panY.isFinite()) return
+        prefs.edit()
+            .putFloat("pdf_zoom_$mapId", zoom.coerceIn(0.85f, 25f))
+            .putFloat("pdf_panx_$mapId", panX)
+            .putFloat("pdf_pany_$mapId", panY)
+            .apply()
+    }
+
+    fun persistOsmCameraState(mapId: String, lat: Double, lon: Double, zoom: Double) {
+        if (!lat.isFinite() || !lon.isFinite() || !zoom.isFinite()) return
+        prefs.edit()
+            .putString("osm_lat_$mapId", lat.toString())
+            .putString("osm_lon_$mapId", lon.toString())
+            .putString("osm_zoom_$mapId", zoom.toString())
+            .apply()
+    }
+
+    fun refreshLibrary(autoResumeLastMap: Boolean = false) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingLibrary = true) }
             val list = repository.getAllMaps()
             _uiState.update { it.copy(maps = list, isLoadingLibrary = false) }
+            if (autoResumeLastMap && _uiState.value.activeMap == null) {
+                val lastId = prefs.getString("last_open_map_id", null)
+                if (!lastId.isNullOrBlank()) {
+                    val lastRecord = list.firstOrNull { it.id == lastId }
+                    if (lastRecord != null) {
+                        openMap(lastRecord)
+                    }
+                }
+            }
         }
     }
 
@@ -668,10 +711,15 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             tileSession?.close()
             tileSession = null
 
+            prefs.edit().putString("last_open_map_id", record.id).apply()
+
             if (record.isOsmMap) {
                 repository.touchMapOpened(record.id)
                 val placemarks = repository.getPlacemarks(record.id)
                 val layers = repository.getLoadedLayers(record.id)
+                val savedLat = prefs.getString("osm_lat_${record.id}", null)?.toDoubleOrNull()
+                val savedLon = prefs.getString("osm_lon_${record.id}", null)?.toDoubleOrNull()
+                val savedZoom = prefs.getString("osm_zoom_${record.id}", null)?.toDoubleOrNull()
                 _uiState.update {
                     it.copy(
                         activeMap = record,
@@ -684,6 +732,10 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                         osmMeasurePoints = emptyList(),
                         selectedPlacemark = null,
                         selectedKmlFeature = null,
+                        isFollowingGps = false,
+                        restoredOsmLat = savedLat,
+                        restoredOsmLon = savedLon,
+                        restoredOsmZoom = savedZoom,
                         isBusy = false,
                         busyMessage = null
                     )
@@ -692,6 +744,63 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            val savedZoom = prefs.getFloat("pdf_zoom_${record.id}", 1f).coerceIn(0.85f, 25f)
+            val savedPanX = prefs.getFloat("pdf_panx_${record.id}", 0f)
+            val savedPanY = prefs.getFloat("pdf_pany_${record.id}", 0f)
+            val pdfFile = File(record.filePath)
+            val cacheFile = pdfBaseCacheFile(record.id)
+
+            // Instant Resume Path: if cached base bitmap exists, open IMMEDIATELY without "Membuka peta PDF..." spinner!
+            val cachedBmp: android.graphics.Bitmap? = withContext(Dispatchers.IO) {
+                if (cacheFile.exists() && cacheFile.length() > 4096L &&
+                    (!pdfFile.exists() || cacheFile.lastModified() >= pdfFile.lastModified())
+                ) {
+                    runCatching { android.graphics.BitmapFactory.decodeFile(cacheFile.absolutePath) }.getOrNull()
+                } else null
+            }
+
+            if (cachedBmp != null) {
+                repository.touchMapOpened(record.id)
+                val placemarks = repository.getPlacemarks(record.id)
+                val layers = repository.getLoadedLayers(record.id)
+                _uiState.update {
+                    it.copy(
+                        activeMap = record,
+                        activeBitmap = cachedBmp,
+                        activeTile = null,
+                        placemarks = placemarks,
+                        kmlLayers = layers,
+                        toolMode = MapToolMode.NORMAL,
+                        measurePoints = emptyList(),
+                        osmMeasurePoints = emptyList(),
+                        selectedPlacemark = null,
+                        selectedKmlFeature = null,
+                        isFollowingGps = false,
+                        restoredPdfZoom = savedZoom,
+                        restoredPdfPanX = savedPanX,
+                        restoredPdfPanY = savedPanY,
+                        isBusy = false,
+                        busyMessage = null
+                    )
+                }
+                // Silently attach PdfTileSession in background so deep zoom stays vector-sharp
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        if (pdfFile.exists()) {
+                            val bgSession = PdfTileSession(pdfFile, pageIndex = 0)
+                            if (_uiState.value.activeMap?.id == record.id) {
+                                tileSession = bgSession
+                            } else {
+                                bgSession.close()
+                            }
+                        }
+                    }
+                }
+                syncActiveMapToWatch()
+                return@launch
+            }
+
+            // First-time open path: render PDF base page and persist fast JPEG cache for instant future opens
             _uiState.update {
                 it.copy(
                     isBusy = true,
@@ -706,9 +815,18 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 repository.touchMapOpened(record.id)
-                val session = PdfTileSession(File(record.filePath), pageIndex = 0)
+                val session = PdfTileSession(pdfFile, pageIndex = 0)
                 val rendered = session.renderBasePage(maxDimensionPx = 2200)
                 tileSession = session
+
+                // Save base bitmap to disk cache asynchronously so reopening never re-renders PDF
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        java.io.FileOutputStream(cacheFile).use { fos ->
+                            rendered.bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, fos)
+                        }
+                    }
+                }
 
                 val placemarks = repository.getPlacemarks(record.id)
                 val layers = repository.getLoadedLayers(record.id)
@@ -721,6 +839,10 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                         placemarks = placemarks,
                         kmlLayers = layers,
                         crosshairPagePoint = PagePoint(0.5, 0.5),
+                        isFollowingGps = false,
+                        restoredPdfZoom = savedZoom,
+                        restoredPdfPanX = savedPanX,
+                        restoredPdfPanY = savedPanY,
                         isBusy = false,
                         busyMessage = null
                     )
@@ -767,6 +889,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun closeActiveMap() {
+        prefs.edit().remove("last_open_map_id").apply()
         locationTracker.stopTracking()
         tileRenderJob?.cancel()
         tileSession?.close()
@@ -783,10 +906,11 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
                 editingPlacemarkDraft = null,
                 toolMode = MapToolMode.NORMAL,
                 measurePoints = emptyList(),
-                osmMeasurePoints = emptyList()
+                osmMeasurePoints = emptyList(),
+                isFollowingGps = false
             )
         }
-        refreshLibrary()
+        refreshLibrary(autoResumeLastMap = false)
     }
 
     fun deleteMap(record: PdfMapRecord) {
@@ -1489,6 +1613,18 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
         locationTracker.startTracking()
     }
 
+    fun setFollowingGps(enabled: Boolean) {
+        if (_uiState.value.isFollowingGps != enabled) {
+            _uiState.update { it.copy(isFollowingGps = enabled) }
+        }
+    }
+
+    fun onUserManualPan() {
+        if (_uiState.value.isFollowingGps) {
+            _uiState.update { it.copy(isFollowingGps = false) }
+        }
+    }
+
     fun centerOnGps() {
         val map = _uiState.value.activeMap ?: return
         val gps = gpsState.value
@@ -1496,11 +1632,12 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             locationTracker.startTracking()
         }
         if (!gps.hasFix) {
-            emitToast("Mencari sinyal GPS...")
+            _uiState.update { it.copy(isFollowingGps = true) }
+            emitToast("Mencari sinyal GPS (mode Ikuti aktif)...")
             return
         }
         if (map.isOsmMap) {
-            _uiState.update { it.copy(outOfBoundsGpsBanner = false) }
+            _uiState.update { it.copy(outOfBoundsGpsBanner = false, isFollowingGps = true) }
             jumpOsmTo(GeoPoint(gps.latitude!!, gps.longitude!!), zoom = null)
             return
         }
@@ -1513,7 +1650,7 @@ class MapViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(outOfBoundsGpsBanner = true) }
             emitToast("Peta di luar lokasi GPS")
         } else {
-            _uiState.update { it.copy(outOfBoundsGpsBanner = false) }
+            _uiState.update { it.copy(outOfBoundsGpsBanner = false, isFollowingGps = true) }
             jumpCameraTo(pt, zoom = null)
         }
     }

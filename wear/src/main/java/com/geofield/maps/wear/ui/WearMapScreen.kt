@@ -41,7 +41,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import android.content.Context
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -55,6 +58,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -125,16 +129,28 @@ fun WearMapScreen(
     var canvasSize by remember { mutableStateOf(IntSize(1, 1)) }
     val crownFocusRequester = remember { FocusRequester() }
 
-    // --- GeoPDF viewport state ---
-    var pdfZoom by remember(state.mapState.mapId) { mutableFloatStateOf(1.25f) }
-    var pdfPanX by remember(state.mapState.mapId) { mutableFloatStateOf(0f) }
-    var pdfPanY by remember(state.mapState.mapId) { mutableFloatStateOf(0f) }
+    val context = LocalContext.current
+    val camPrefs = remember { context.getSharedPreferences("wear_map_cam", Context.MODE_PRIVATE) }
+    val mapKey = state.mapState.mapId.ifBlank { "default" }
+    var isFollowingGps by remember(mapKey) { mutableStateOf(false) }
 
-    // --- OSM viewport state ---
-    val initialCenter = remember(state.focusedMapPoint, state.mapState.mapId) {
+    // --- GeoPDF viewport state (restores last zoom & pan immediately!) ---
+    var pdfZoom by remember(mapKey) {
+        mutableFloatStateOf(camPrefs.getFloat("pdf_z_$mapKey", 1.25f).coerceIn(PDF_MIN_ZOOM, PDF_MAX_ZOOM))
+    }
+    var pdfPanX by remember(mapKey) { mutableFloatStateOf(camPrefs.getFloat("pdf_px_$mapKey", 0f)) }
+    var pdfPanY by remember(mapKey) { mutableFloatStateOf(camPrefs.getFloat("pdf_py_$mapKey", 0f)) }
+
+    // --- OSM viewport state (restores last center & zoom immediately!) ---
+    val savedOsmLat = remember(mapKey) { camPrefs.getString("osm_lat_$mapKey", null)?.toDoubleOrNull() }
+    val savedOsmLon = remember(mapKey) { camPrefs.getString("osm_lon_$mapKey", null)?.toDoubleOrNull() }
+    val savedOsmZoom = remember(mapKey) { camPrefs.getString("osm_z_$mapKey", null)?.toDoubleOrNull() }
+
+    val initialCenter = remember(state.focusedMapPoint, mapKey) {
         val fp = state.focusedMapPoint
         when {
             fp != null -> fp.latitude to fp.longitude
+            savedOsmLat != null && savedOsmLon != null -> savedOsmLat to savedOsmLon
             state.gpsFix != null -> state.gpsFix.latitude to state.gpsFix.longitude
             state.mapState.centerLat != null && state.mapState.centerLon != null ->
                 state.mapState.centerLat to state.mapState.centerLon
@@ -143,15 +159,20 @@ fun WearMapScreen(
             else -> -2.5489 to 118.0149
         }
     }
-    var osmCenterLat by remember(state.mapState.mapId, state.focusedMapPoint?.id) {
+    var osmCenterLat by remember(mapKey, state.focusedMapPoint?.id) {
         mutableDoubleStateOf(initialCenter.first)
     }
-    var osmCenterLon by remember(state.mapState.mapId, state.focusedMapPoint?.id) {
+    var osmCenterLon by remember(mapKey, state.focusedMapPoint?.id) {
         mutableDoubleStateOf(initialCenter.second)
     }
-    var osmZoom by remember(state.mapState.mapId, state.focusedMapPoint?.id) {
+    var osmZoom by remember(mapKey, state.focusedMapPoint?.id) {
         mutableDoubleStateOf(
-            if (state.focusedMapPoint != null || state.gpsFix != null || state.mapState.points.isNotEmpty()) 15.5 else 5.0
+            when {
+                state.focusedMapPoint != null -> 15.5
+                savedOsmZoom != null -> savedOsmZoom.coerceIn(OSM_MIN_ZOOM, OSM_MAX_ZOOM)
+                state.gpsFix != null || state.mapState.points.isNotEmpty() -> 15.5
+                else -> 5.0
+            }
         )
     }
     var tileTick by remember { mutableIntStateOf(0) }
@@ -210,6 +231,47 @@ fun WearMapScreen(
     // Grab focus so physical watch Crown / Rotating Bezel controls zoom immediately
     LaunchedEffect(Unit) {
         runCatching { crownFocusRequester.requestFocus() }
+    }
+
+    // Auto-follow blue dot while user walks on Wear OS — strictly preserves user's zoom!
+    LaunchedEffect(state.gpsFix?.latitude, state.gpsFix?.longitude, isFollowingGps, useGeoPdf, canvasSize) {
+        val gps = state.gpsFix ?: return@LaunchedEffect
+        if (!isFollowingGps) return@LaunchedEffect
+        if (useGeoPdf && geoBitmap != null && canvasSize.width > 10 && canvasSize.height > 10) {
+            val pt = state.mapState.geoPdfAffine?.geoToPage(gps.latitude, gps.longitude)
+            if (pt != null && pt.first in -0.2..1.2 && pt.second in -0.2..1.2) {
+                val keepZoom = pdfZoom.coerceIn(PDF_MIN_ZOOM, PDF_MAX_ZOOM)
+                val baseScale = min(
+                    canvasSize.width.toFloat() / geoBitmap.width.toFloat().coerceAtLeast(1f),
+                    canvasSize.height.toFloat() / geoBitmap.height.toFloat().coerceAtLeast(1f)
+                )
+                val drawnW = geoBitmap.width * baseScale * keepZoom
+                val drawnH = geoBitmap.height * baseScale * keepZoom
+                val (cx, cy) = clampPdfPan(
+                    keepZoom,
+                    (0.5f - pt.first.toFloat()) * drawnW,
+                    (0.5f - pt.second.toFloat()) * drawnH
+                )
+                pdfPanX = cx
+                pdfPanY = cy
+            }
+        } else if (!useGeoPdf) {
+            osmCenterLat = gps.latitude
+            osmCenterLon = gps.longitude
+        }
+    }
+
+    // Debounced persist of Wear OS last zoom & position
+    LaunchedEffect(pdfZoom, pdfPanX, pdfPanY, osmCenterLat, osmCenterLon, osmZoom, mapKey) {
+        delay(350L)
+        camPrefs.edit()
+            .putFloat("pdf_z_$mapKey", pdfZoom)
+            .putFloat("pdf_px_$mapKey", pdfPanX)
+            .putFloat("pdf_py_$mapKey", pdfPanY)
+            .putString("osm_lat_$mapKey", osmCenterLat.toString())
+            .putString("osm_lon_$mapKey", osmCenterLon.toString())
+            .putString("osm_z_$mapKey", osmZoom.toString())
+            .apply()
     }
 
     // Center GeoPDF view on focused point when opened from PointList / CompassNav
@@ -298,6 +360,9 @@ fun WearMapScreen(
                 .fillMaxSize()
                 .pointerInput(useGeoPdf, geoBitmap) {
                     detectTransformGestures { _, pan, zoomChange, _ ->
+                        if (zoomChange in 0.96f..1.04f && pan.getDistance() > 5f) {
+                            isFollowingGps = false
+                        }
                         if (useGeoPdf) {
                             val safeZoomChange = if (zoomChange.isFinite() && zoomChange > 0f) zoomChange else 1f
                             val newZoom = (pdfZoom * safeZoomChange).coerceIn(PDF_MIN_ZOOM, PDF_MAX_ZOOM)
@@ -812,12 +877,12 @@ fun WearMapScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Center on Watch GPS (pertahankan skala zoom saat ini tanpa zoom out)
+                // Center on Watch GPS (pertahankan skala zoom saat ini + aktifkan mode Ikuti saat berjalan)
                 Box(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(BtnBg)
+                        .background(if (isFollowingGps) Color(0xFF0284C7) else BtnBg)
                         .clickable {
                             if (!state.hasLocationPermission) {
                                 onRequestLocationPermission()
@@ -825,14 +890,15 @@ fun WearMapScreen(
                             }
                             val gps = state.gpsFix
                             if (gps == null) {
+                                isFollowingGps = true
                                 onShowBanner("Mencari sinyal GPS jam...")
                                 return@clickable
                             }
+                            isFollowingGps = true
                             if (useGeoPdf && geoBitmap != null) {
                                 val affine = state.mapState.geoPdfAffine
                                 val pagePt = affine?.geoToPage(gps.latitude, gps.longitude)
                                 if (pagePt != null && pagePt.first in -0.2..1.2 && pagePt.second in -0.2..1.2) {
-                                    // Pertahankan skala pdfZoom saat ini (jangan zoom out/ubah skala)
                                     val keepZoom = pdfZoom.coerceIn(PDF_MIN_ZOOM, PDF_MAX_ZOOM)
                                     val baseScale = min(
                                         canvasSize.width.toFloat() / geoBitmap.width.toFloat().coerceAtLeast(1f),
@@ -851,7 +917,6 @@ fun WearMapScreen(
                                     onShowBanner("GPS di luar area GeoPDF ini")
                                 }
                             } else {
-                                // Pertahankan skala osmZoom saat ini (jangan zoom out)
                                 osmCenterLat = gps.latitude
                                 osmCenterLon = gps.longitude
                             }
@@ -861,7 +926,7 @@ fun WearMapScreen(
                     Icon(
                         imageVector = Icons.Default.LocationOn,
                         contentDescription = "Pusatkan GPS",
-                        tint = CyanAccent,
+                        tint = if (isFollowingGps) Color.White else CyanAccent,
                         modifier = Modifier.size(18.dp)
                     )
                 }
@@ -997,17 +1062,22 @@ private fun DrawScope.drawWatchPin(pos: Offset, fillColor: Color, selected: Bool
 
 private fun DrawScope.drawGpsBlueDot(pos: Offset, headingDeg: Float?) {
     if (headingDeg != null && headingDeg.isFinite()) {
-        rotate(degrees = headingDeg, pivot = pos) {
-            val cone = Path().apply {
-                moveTo(pos.x, pos.y)
-                lineTo(pos.x - 14f, pos.y - 28f)
-                lineTo(pos.x + 14f, pos.y - 28f)
-                close()
-            }
-            drawPath(cone, color = GpsBlue.copy(alpha = 0.32f))
-        }
+        val beamR = 40f
+        val sweep = 60f
+        drawArc(
+            brush = Brush.radialGradient(
+                colors = listOf(Color(0xCC38BDF8), Color(0x662563EB), Color(0x002563EB)),
+                center = pos,
+                radius = beamR
+            ),
+            startAngle = headingDeg - 90f - (sweep / 2f),
+            sweepAngle = sweep,
+            useCenter = true,
+            topLeft = Offset(pos.x - beamR, pos.y - beamR),
+            size = Size(beamR * 2f, beamR * 2f)
+        )
     }
-    drawCircle(color = GpsBlue.copy(alpha = 0.25f), radius = 15f, center = pos)
+    drawCircle(color = GpsBlue.copy(alpha = 0.24f), radius = 15f, center = pos)
     drawCircle(color = Color.White, radius = 7.5f, center = pos)
     drawCircle(color = GpsBlue, radius = 5.2f, center = pos)
     drawCircle(color = Color.White, radius = 7.5f, center = pos, style = Stroke(width = 1.5f))

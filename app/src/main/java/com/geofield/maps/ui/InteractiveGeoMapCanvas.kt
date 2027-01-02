@@ -24,7 +24,10 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -84,8 +87,15 @@ fun InteractiveGeoMapCanvas(
     showBingSatelliteUnderlay: Boolean = false,
     pdfOpacity: Float = 1f,
     isTouchLocked: Boolean = false,
+    compassHeadingDeg: Float? = null,
+    isFollowingGps: Boolean = false,
+    initialZoom: Float = 1f,
+    initialPanX: Float = 0f,
+    initialPanY: Float = 0f,
     cameraJump: CameraJumpRequest?,
     zoomCommandNonce: Pair<Int, Float>,
+    onUserManualPan: () -> Unit = {},
+    onPersistCameraState: (zoom: Float, panX: Float, panY: Float) -> Unit = { _, _, _ -> },
     onCrosshairChanged: (PagePoint) -> Unit,
     onViewportChanged: (NormalizedRect, Float, Int, Int) -> Unit,
     onPlacemarkTapped: (UserPlacemark) -> Unit,
@@ -117,8 +127,8 @@ fun InteractiveGeoMapCanvas(
         return img
     }
 
-    var zoom by remember(bitmap) { mutableFloatStateOf(1f) }
-    var pan by remember(bitmap) { mutableStateOf(Offset.Zero) }
+    var zoom by remember(bitmap) { mutableFloatStateOf(initialZoom.coerceIn(0.85f, 25f)) }
+    var pan by remember(bitmap) { mutableStateOf(Offset(initialPanX, initialPanY)) }
 
     fun computeBaseRect(): FloatArray {
         val cw = canvasSize.width.toFloat().coerceAtLeast(1f)
@@ -202,11 +212,48 @@ fun InteractiveGeoMapCanvas(
         }
     }
 
+    // Clamp restored initial pan once canvasSize is known and trigger crisp tile if restored zoomed-in
+    LaunchedEffect(bitmap, canvasSize) {
+        if (canvasSize.width > 0 && canvasSize.height > 0) {
+            pan = clampPan(pan, zoom)
+            notifyViewportAndCrosshair()
+        }
+    }
+
+    // Auto-follow blue dot while user walks — strictly preserves user's current zoom scale!
+    LaunchedEffect(gpsState.latitude, gpsState.longitude, isFollowingGps, canvasSize) {
+        if (isFollowingGps && transform.isGeoreferenced && gpsState.hasFix && canvasSize.width > 0 && canvasSize.height > 0) {
+            val pt = transform.geoToPage(gpsState.latitude!!, gpsState.longitude!!)
+            if (pt != null && transform.viewportRect.contains(pt, 0.08)) {
+                val (baseL, baseT, baseW, baseH) = computeBaseRect()
+                val cx = canvasSize.width / 2f
+                val cy = canvasSize.height / 2f
+                val targetUnscaledX = baseL + pt.x.toFloat() * baseW
+                val targetUnscaledY = baseT + pt.y.toFloat() * baseH
+                pan = clampPan(
+                    Offset(
+                        x = -(targetUnscaledX - cx) * zoom,
+                        y = -(targetUnscaledY - cy) * zoom
+                    ),
+                    zoom
+                )
+                notifyViewportAndCrosshair()
+            }
+        }
+    }
+
+    // Debounced persistence of user's last zoom & pan for instant resume on next app launch
+    LaunchedEffect(zoom, pan) {
+        delay(350L)
+        onPersistCameraState(zoom, pan.x, pan.y)
+    }
+
     LaunchedEffect(cameraJump, canvasSize) {
         if (cameraJump != null && canvasSize.width > 0 && canvasSize.height > 0) {
             val (baseL, baseT, baseW, baseH) = computeBaseRect()
             val cx = canvasSize.width / 2f
             val cy = canvasSize.height / 2f
+            // Strictly preserve user's chosen zoom when targetZoom == null (e.g., My Location button)
             val newZoom = (cameraJump.targetZoom?.let { maxOf(zoom, it) } ?: zoom).coerceIn(0.85f, 25f)
             val targetUnscaledX = baseL + cameraJump.targetPagePoint.x.toFloat() * baseW
             val targetUnscaledY = baseT + cameraJump.targetPagePoint.y.toFloat() * baseH
@@ -244,6 +291,7 @@ fun InteractiveGeoMapCanvas(
     val currentTransform by rememberUpdatedState(transform)
     val currentToolMode by rememberUpdatedState(toolMode)
     val currentLocked by rememberUpdatedState(isTouchLocked)
+    val currentOnManualPan by rememberUpdatedState(onUserManualPan)
 
     val labelTextPaint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -363,6 +411,10 @@ fun InteractiveGeoMapCanvas(
                 detectTransformGestures { centroid, gesturePan, gestureZoom, _ ->
                     if (currentLocked || draggingPlacemark != null) return@detectTransformGestures
                     if (!gestureZoom.isFinite() || gestureZoom <= 0.1f || !centroid.x.isFinite() || !centroid.y.isFinite()) return@detectTransformGestures
+                    // Only pause auto-follow on intentional manual drag (not pure pinch-zoom)
+                    if (gestureZoom in 0.96f..1.04f && gesturePan.getDistance() > 5f) {
+                        currentOnManualPan()
+                    }
                     val oldZoom = zoom
                     val safeZoom = gestureZoom.coerceIn(0.6f, 1.8f)
                     val newZoom = (oldZoom * safeZoom).coerceIn(0.85f, 25f)
@@ -607,7 +659,7 @@ fun InteractiveGeoMapCanvas(
                 }
             }
 
-            // 4. Draw Live GPS Blue Dot & Accuracy Halo
+            // 4. Draw Live GPS Blue Dot, Compass Flashlight Beam & Accuracy Halo
             if (transform.isGeoreferenced && gpsState.hasFix) {
                 val gpsPage = transform.geoToPage(gpsState.latitude!!, gpsState.longitude!!)
                 if (gpsPage != null) {
@@ -618,16 +670,40 @@ fun InteractiveGeoMapCanvas(
                         if (metersPerNormX != null && accMeters != null && metersPerNormX > 0.0) {
                             val accNorm = accMeters / metersPerNormX
                             val accRadiusPx = (accNorm * baseW * zoom).toFloat().coerceIn(18f, 260f)
-                            drawCircle(color = Color(0x332563EB), radius = accRadiusPx, center = gpsScreen)
+                            drawCircle(color = Color(0x2A2563EB), radius = accRadiusPx, center = gpsScreen)
                             drawCircle(
-                                color = Color(0x882563EB),
+                                color = Color(0x772563EB),
                                 radius = accRadiusPx,
                                 center = gpsScreen,
-                                style = Stroke(width = 2.5f)
+                                style = Stroke(width = 2.2f)
+                            )
+                        }
+                        // Directional Compass Flashlight Beam (cahaya sorot mengikuti kompas)
+                        val heading = compassHeadingDeg ?: gpsState.bearing
+                        if (heading != null && heading.isFinite()) {
+                            val beamRadius = 74f
+                            val sweepDeg = 58f
+                            val startDeg = heading - 90f - (sweepDeg / 2f)
+                            drawArc(
+                                brush = Brush.radialGradient(
+                                    colors = listOf(
+                                        Color(0xBB38BDF8),
+                                        Color(0x662563EB),
+                                        Color(0x002563EB)
+                                    ),
+                                    center = gpsScreen,
+                                    radius = beamRadius
+                                ),
+                                startAngle = startDeg,
+                                sweepAngle = sweepDeg,
+                                useCenter = true,
+                                topLeft = Offset(gpsScreen.x - beamRadius, gpsScreen.y - beamRadius),
+                                size = Size(beamRadius * 2f, beamRadius * 2f)
                             )
                         }
                         drawCircle(color = Color.White, radius = 16f, center = gpsScreen)
                         drawCircle(color = Color(0xFF2563EB), radius = 11f, center = gpsScreen)
+                        drawCircle(color = Color(0x8893C5FD), radius = 4.5f, center = Offset(gpsScreen.x - 2f, gpsScreen.y - 2f))
                     }
                 }
             }
